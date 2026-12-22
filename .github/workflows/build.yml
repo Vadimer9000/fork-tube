@@ -1,0 +1,54 @@
+name: Build ForkTube (Phone & TV)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: forktube-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test & Build Phone + TV APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run unit tests and build both APKs
+        run: gradle :core:testDebugUnitTest :app-phone:assembleDebug :app-tv:assembleDebug --stacktrace
+
+      - name: Rename APK outputs
+        run: |
+          cp app-phone/build/outputs/apk/debug/app-phone-debug.apk fork-tube-phone-debug.apk
+          cp app-tv/build/outputs/apk/debug/app-tv-debug.apk fork-tube-tv-debug.apk
+
+      - name: Upload Phone APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-tube-phone-debug
+          path: fork-tube-phone-debug.apk
+          retention-days: 7
+
+      - name: Upload TV APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-tube-tv-debug
+          path: fork-tube-tv-debug.apk
+          retention-days: 7
