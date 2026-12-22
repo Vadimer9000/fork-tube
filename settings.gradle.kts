@@ -16,5 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "ForkTube"
 include(":core")
-include(":app-phone")
-include(":app-tv")
+include(":app")

@@ -1,4 +1,4 @@
-package ru.forktube.phone
+package ru.forktube.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -19,13 +19,14 @@ import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 
 /**
- * Foreground media service keeping WebView audio alive when the phone screen turns off
- * or the user leaves the app. Communicates play/pause/stop actions back via [controlCallback].
+ * Foreground media service keeping WebView audio alive when the screen turns off
+ * or the user leaves the app. Relays play/pause/stop actions back via [controlCallback].
  */
 class BackgroundPlaybackService : Service() {
     private var mediaSession: MediaSessionCompat? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentTitle: String = "ForkTube"
+    private var currentSubtitle: String = "Фоновое воспроизведение"
     private var isPlaying: Boolean = false
 
     override fun onCreate() {
@@ -56,10 +57,11 @@ class BackgroundPlaybackService : Service() {
         when (intent?.action) {
             ACTION_UPDATE -> {
                 currentTitle = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "ForkTube"
+                currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE)?.takeIf { it.isNotBlank() } ?: "Фоновое воспроизведение"
                 isPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false)
                 updateWakeLock(isPlaying)
-                updateMediaSession(currentTitle, isPlaying)
-                promoteForeground(buildNotification(currentTitle, isPlaying))
+                updateMediaSession(currentTitle, currentSubtitle, isPlaying)
+                promoteForeground(buildNotification(currentTitle, currentSubtitle, isPlaying))
             }
 
             ACTION_TOGGLE -> {
@@ -83,12 +85,12 @@ class BackgroundPlaybackService : Service() {
         }
     }
 
-    private fun updateMediaSession(title: String, playing: Boolean) {
+    private fun updateMediaSession(title: String, subtitle: String, playing: Boolean) {
         val session = mediaSession ?: return
         session.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "ForkTube")
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle)
                 .build()
         )
         val state = if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
@@ -117,7 +119,7 @@ class BackgroundPlaybackService : Service() {
         }
     }
 
-    private fun buildNotification(title: String, playing: Boolean): Notification {
+    private fun buildNotification(title: String, subtitle: String, playing: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -145,7 +147,7 @@ class BackgroundPlaybackService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(title)
-            .setContentText("Фоновое воспроизведение")
+            .setContentText(subtitle)
             .setContentIntent(openIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(playing)
@@ -198,19 +200,21 @@ class BackgroundPlaybackService : Service() {
     companion object {
         private const val CHANNEL_ID = "forktube_playback"
         private const val NOTIFICATION_ID = 4021
-        private const val ACTION_UPDATE = "ru.forktube.phone.ACTION_UPDATE"
-        private const val ACTION_TOGGLE = "ru.forktube.phone.ACTION_TOGGLE"
-        private const val ACTION_STOP = "ru.forktube.phone.ACTION_STOP"
+        private const val ACTION_UPDATE = "ru.forktube.app.ACTION_UPDATE"
+        private const val ACTION_TOGGLE = "ru.forktube.app.ACTION_TOGGLE"
+        private const val ACTION_STOP = "ru.forktube.app.ACTION_STOP"
         private const val EXTRA_TITLE = "title"
+        private const val EXTRA_SUBTITLE = "subtitle"
         private const val EXTRA_PLAYING = "playing"
 
         @Volatile
         var controlCallback: ((ControlAction) -> Unit)? = null
 
-        fun update(context: Context, title: String, playing: Boolean) {
+        fun update(context: Context, title: String, subtitle: String, playing: Boolean) {
             val intent = Intent(context, BackgroundPlaybackService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_SUBTITLE, subtitle)
                 putExtra(EXTRA_PLAYING, playing)
             }
             ContextCompat.startForegroundService(context, intent)

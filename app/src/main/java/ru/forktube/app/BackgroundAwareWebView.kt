@@ -1,11 +1,11 @@
-package ru.forktube.phone
+package ru.forktube.app
 
 import android.content.Context
 import android.view.View
 import android.webkit.WebView
 
 /**
- * Custom WebView that keeps reporting VISIBLE to Chromium when background playback is active,
+ * Custom WebView that keeps reporting VISIBLE to Chromium when background playback is enabled,
  * preventing Android from suspending the HTML5 audio stream when the screen turns off.
  */
 class BackgroundAwareWebView(context: Context) : WebView(context) {

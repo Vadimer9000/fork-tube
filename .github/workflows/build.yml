@@ -1,4 +1,4 @@
-name: Build ForkTube (Phone & TV)
+name: Build ForkTube (Unified Phone & TV)
 
 on:
   push:
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    name: Test & Build Phone + TV APKs
+    name: Test & Build Unified APK
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -31,24 +31,15 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run unit tests and build both APKs
-        run: gradle :core:testDebugUnitTest :app-phone:assembleDebug :app-tv:assembleDebug --stacktrace
+      - name: Run unit tests and build APK
+        run: gradle :core:testDebugUnitTest :app:assembleDebug --stacktrace
 
-      - name: Rename APK outputs
-        run: |
-          cp app-phone/build/outputs/apk/debug/app-phone-debug.apk fork-tube-phone-debug.apk
-          cp app-tv/build/outputs/apk/debug/app-tv-debug.apk fork-tube-tv-debug.apk
+      - name: Rename APK output
+        run: cp app/build/outputs/apk/debug/app-debug.apk fork-tube-debug.apk
 
-      - name: Upload Phone APK
+      - name: Upload ForkTube APK
         uses: actions/upload-artifact@v4
         with:
-          name: fork-tube-phone-debug
-          path: fork-tube-phone-debug.apk
-          retention-days: 7
-
-      - name: Upload TV APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: fork-tube-tv-debug
-          path: fork-tube-tv-debug.apk
+          name: fork-tube-debug
+          path: fork-tube-debug.apk
           retention-days: 7

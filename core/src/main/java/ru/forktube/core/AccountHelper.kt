@@ -3,22 +3,46 @@ package ru.forktube.core
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 
-/** Checks YouTube session presence using cookies locally without ever logging token values. */
+/** Checks YouTube / RuTube session presence locally via cookies without ever logging values. */
 object AccountHelper {
-    private val authCookieNames = setOf("SAPISID", "__Secure-3PAPISID", "SID")
-    private val domains = listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com")
+    private val ytAuthCookies = setOf("SAPISID", "__Secure-3PAPISID", "SID")
+    private val ytDomains = listOf(
+        "https://www.youtube.com",
+        "https://m.youtube.com",
+        "https://youtube.com"
+    )
 
-    fun isSignedIn(): Boolean = runCatching {
+    private val rtAuthCookies = setOf(
+        "sessionid",
+        "rt_session",
+        "access_token",
+        "jwt",
+        "user_id",
+        "uid",
+        "authorization"
+    )
+    private val rtDomains = listOf("https://rutube.ru", "https://www.rutube.ru")
+
+    fun isSignedIn(platform: VideoPlatform = VideoPlatform.YOUTUBE): Boolean = runCatching {
         val manager = CookieManager.getInstance()
-        domains.any { domain ->
-            val raw = manager.getCookie(domain).orEmpty()
-            raw.split(';').any { pair ->
-                val name = pair.substringBefore('=').trim()
-                val value = pair.substringAfter('=', "").trim()
-                name in authCookieNames && value.isNotEmpty()
-            }
+        when (platform) {
+            VideoPlatform.YOUTUBE -> hasAnyCookie(manager, ytDomains, ytAuthCookies)
+            VideoPlatform.RUTUBE -> hasAnyCookie(manager, rtDomains, rtAuthCookies)
         }
     }.getOrDefault(false)
+
+    private fun hasAnyCookie(
+        manager: CookieManager,
+        domains: List<String>,
+        names: Set<String>
+    ): Boolean = domains.any { domain ->
+        val raw = manager.getCookie(domain).orEmpty()
+        raw.split(';').any { pair ->
+            val name = pair.substringBefore('=').trim().lowercase()
+            val value = pair.substringAfter('=', "").trim()
+            names.any { it.equals(name, ignoreCase = true) } && value.isNotEmpty()
+        }
+    }
 
     fun flush() {
         runCatching { CookieManager.getInstance().flush() }
