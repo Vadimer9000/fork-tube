@@ -121,10 +121,12 @@ class CoreFormatAndDiagnosticsTest {
     @Test fun parsesExpiryAndSelectsBestNonExpiredQuality() {
         val futureSec = (System.currentTimeMillis() / 1000L) + 3600L
         val pastSec = (System.currentTimeMillis() / 1000L) - 100L
-        val expiredQ = StreamQuality("1080p", "https://rr1.googlevideo.com/v?expire=$pastSec", height = 1080)
-        val q360 = StreamQuality("360p", "https://rr1.googlevideo.com/v?expire=$futureSec", height = 360)
-        val q1080 = StreamQuality("1080p", "https://rr1.googlevideo.com/v?expire=$futureSec", audioUrl = "https://a", height = 1080)
-        val q2160 = StreamQuality("2160p", "https://rr1.googlevideo.com/v?expire=$futureSec", audioUrl = "https://a", height = 2160)
+        val expiredUrl = "https://rr1.googlevideo.com/v?expire=$pastSec"
+        val futureUrl = "https://rr1.googlevideo.com/v?expire=$futureSec"
+        val expiredQ = StreamQuality("1080p", expiredUrl, height = 1080, expiresAtMs = parseStreamExpiryMs(expiredUrl))
+        val q360 = StreamQuality("360p", futureUrl, height = 360, expiresAtMs = parseStreamExpiryMs(futureUrl))
+        val q1080 = StreamQuality("1080p", futureUrl, audioUrl = "https://a", height = 1080, expiresAtMs = parseStreamExpiryMs(futureUrl))
+        val q2160 = StreamQuality("2160p", futureUrl, audioUrl = "https://a", height = 2160, expiresAtMs = parseStreamExpiryMs(futureUrl))
 
         assertTrue(expiredQ.isExpired())
         assertFalse(q1080.isExpired())

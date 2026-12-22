@@ -62,7 +62,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VERSION_CODE=$((100 + ${{ github.run_number }}))
-          PATCH=$((${{ github.run_number }} - 10))
+          PATCH=$((${{ github.run_number }} - 11))
           if [ "$PATCH" -lt 0 ]; then PATCH=0; fi
           VERSION_NAME="0.3.${PATCH}"
           echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
