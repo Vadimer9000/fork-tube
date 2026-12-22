@@ -459,6 +459,7 @@ fun TvSettingsScreen(
     onSwitchPlatform: (VideoPlatform) -> Unit,
     onSwitchUiMode: (UiMode) -> Unit,
     onSignIn: () -> Unit,
+    onOpenQrLogin: () -> Unit,
     onSignOut: () -> Unit,
     onExit: () -> Unit
 ) {
@@ -504,6 +505,16 @@ fun TvSettingsScreen(
                     label = if (profile.signedIn) "Выйти" else "Войти",
                     accent = accent,
                     onClick = if (profile.signedIn) onSignOut else onSignIn
+                )
+            }
+        }
+
+        if (!profile.signedIn) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvFocusableButton(
+                    label = "Вход по QR-коду с телефона",
+                    accent = accent,
+                    onClick = onOpenQrLogin
                 )
             }
         }

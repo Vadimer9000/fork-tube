@@ -1,11 +1,12 @@
 package ru.forktube.core
 
+import android.content.Context
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 
-/** Checks YouTube / RuTube session presence locally via cookies without ever logging values. */
+/** Checks YouTube / RuTube session presence locally via cookies/token without logging values. */
 object AccountHelper {
-    private val ytAuthCookies = setOf("SAPISID", "__Secure-3PAPISID", "SID")
+    private val ytAuthCookies = setOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID")
     private val ytDomains = listOf(
         "https://www.youtube.com",
         "https://m.youtube.com",
@@ -19,7 +20,8 @@ object AccountHelper {
         "jwt",
         "user_id",
         "uid",
-        "authorization"
+        "authorization",
+        "sso_auth_status"
     )
     private val rtDomains = listOf("https://rutube.ru", "https://www.rutube.ru")
 
@@ -27,7 +29,12 @@ object AccountHelper {
         val manager = CookieManager.getInstance()
         when (platform) {
             VideoPlatform.YOUTUBE -> hasAnyCookie(manager, ytDomains, ytAuthCookies)
-            VideoPlatform.RUTUBE -> hasAnyCookie(manager, rtDomains, rtAuthCookies)
+            VideoPlatform.RUTUBE -> {
+                if (WebViewCookieJar.getRuTubeBearerToken().isNotBlank()) return@runCatching true
+                val sso = WebViewCookieJar.cookieValue("https://rutube.ru", "sso_auth_status")
+                if (sso == "1" || sso.equals("true", ignoreCase = true)) return@runCatching true
+                hasAnyCookie(manager, rtDomains, rtAuthCookies - "sso_auth_status")
+            }
         }
     }.getOrDefault(false)
 
@@ -45,14 +52,15 @@ object AccountHelper {
     }
 
     fun buildYouTubeAuthHeader(origin: String = "https://www.youtube.com"): String? =
-        WebViewCookieJar.computeSapiSidHash(origin)
+        WebViewCookieJar.computeYouTubeAuthHeader(origin)
 
     fun flush() {
         runCatching { CookieManager.getInstance().flush() }
     }
 
-    fun signOut(onDone: () -> Unit = {}) {
+    fun signOut(context: Context? = null, onDone: () -> Unit = {}) {
         runCatching {
+            if (context != null) WebViewCookieJar.clearRuTubeBearerToken(context)
             val manager = CookieManager.getInstance()
             manager.removeAllCookies {
                 manager.flush()

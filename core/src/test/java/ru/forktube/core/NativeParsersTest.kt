@@ -51,10 +51,67 @@ class NativeParsersTest {
         )
         val streams = YouTubeInnerTubeClient.parsePlayerStreams(playerJson, "TestUA")
         assertEquals(2, streams.size)
-        assertEquals("1080p", streams[0].label)
-        assertEquals("https://example.com/audio.m4a", streams[0].audioUrl)
-        assertEquals("360p", streams[1].label)
-        assertEquals(null, streams[1].audioUrl)
+        // Muxed MP4 is sorted before split adaptive MP4 to reduce HTTP 403 risk
+        assertEquals("360p", streams[0].label)
+        assertEquals(null, streams[0].audioUrl)
+        assertEquals("1080p", streams[1].label)
+        assertEquals("https://example.com/audio.m4a", streams[1].audioUrl)
+    }
+
+    @Test fun parsesYouTubeLockupViewModelAndRuTubeHistory() {
+        val lockupJson = JSONObject(
+            """
+            {
+              "lockupViewModel": {
+                "contentId": "abcDEF12345",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "contentImage": {
+                  "thumbnailViewModel": {
+                    "image": {"sources": [{"url": "https://i.ytimg.com/vi/abcDEF12345/hq720.jpg"}]}
+                  }
+                },
+                "metadata": {
+                  "lockupMetadataViewModel": {
+                    "title": {"content": "Modern Card Video"},
+                    "metadata": {
+                      "contentMetadataViewModel": {
+                        "metadataRows": [
+                          {"metadataParts": [{"text": {"content": "Modern Channel"}}]},
+                          {"metadataParts": [{"text": {"content": "5 тыс."}}, {"text": {"content": "2 дня назад"}}]}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        val ytItems = YouTubeInnerTubeClient.parseInnerTubeVideos(lockupJson)
+        assertEquals(1, ytItems.size)
+        assertEquals("abcDEF12345", ytItems[0].id)
+        assertEquals("Modern Card Video", ytItems[0].title)
+        assertEquals("Modern Channel", ytItems[0].channelName)
+
+        val rtHistJson = JSONObject(
+            """
+            {
+              "results": [
+                {
+                  "video": {
+                    "id": "abcdef0123456789abcdef0123456789",
+                    "title": "Watched Video",
+                    "duration": 90,
+                    "author": {"id": 7, "name": "Chan"}
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val rtItems = RuTubeApiClient.parseRuTubeVideoList(rtHistJson)
+        assertEquals(1, rtItems.size)
+        assertEquals("Watched Video", rtItems[0].title)
     }
 
     @Test fun parsesRuTubeVideoListAndPlayOptions() {

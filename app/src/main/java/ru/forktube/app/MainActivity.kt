@@ -51,6 +51,7 @@ import ru.forktube.core.UiMode
 import ru.forktube.core.VideoDetails
 import ru.forktube.core.VideoItem
 import ru.forktube.core.VideoPlatform
+import ru.forktube.core.WebViewCookieJar
 import ru.forktube.core.YouTubeInnerTubeClient
 import ru.forktube.core.extractVideoIdFromUrl
 
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
     private val homeLoading = MutableStateFlow(false)
     private val subsFeed = MutableStateFlow<ApiResult<List<VideoItem>>?>(null)
     private val subsLoading = MutableStateFlow(false)
+    private val remoteHistory = MutableStateFlow<List<VideoItem>>(emptyList())
     private val searchResults = MutableStateFlow<ApiResult<List<VideoItem>>?>(null)
     private val searchLoading = MutableStateFlow(false)
     private val channelDetails = MutableStateFlow<ApiResult<ChannelDetails>?>(null)
@@ -79,6 +81,9 @@ class MainActivity : ComponentActivity() {
     private val playerExpanded = MutableStateFlow(false)
 
     private val authPlatform = MutableStateFlow<VideoPlatform?>(null)
+    private val showTvQr = MutableStateFlow<VideoPlatform?>(null)
+    private val pendingPairRequest = MutableStateFlow<QrPairRequest?>(null)
+    private val pairStatusMessage = MutableStateFlow<String?>(null)
     private val fallbackWeb = MutableStateFlow<Pair<String, String>?>(null)
     private val inPipMode = MutableStateFlow(false)
     private val tvOverlayWake = MutableStateFlow(0)
@@ -92,6 +97,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WebViewCookieJar.init(this)
         settingsStore = SettingsStore(this)
         libraryDb = LocalLibraryDb(this)
 
@@ -150,6 +156,7 @@ class MainActivity : ComponentActivity() {
             val isHomeLoading by homeLoading.collectAsStateWithLifecycle()
             val subsState by subsFeed.collectAsStateWithLifecycle()
             val isSubsLoading by subsLoading.collectAsStateWithLifecycle()
+            val cloudHistory by remoteHistory.collectAsStateWithLifecycle()
             val searchState by searchResults.collectAsStateWithLifecycle()
             val isSearchLoading by searchLoading.collectAsStateWithLifecycle()
             val chState by channelDetails.collectAsStateWithLifecycle()
@@ -170,6 +177,9 @@ class MainActivity : ComponentActivity() {
 
             val pip by inPipMode.collectAsStateWithLifecycle()
             val authTarget by authPlatform.collectAsStateWithLifecycle()
+            val tvQrTarget by showTvQr.collectAsStateWithLifecycle()
+            val pairReq by pendingPairRequest.collectAsStateWithLifecycle()
+            val pairMsg by pairStatusMessage.collectAsStateWithLifecycle()
             val fallback by fallbackWeb.collectAsStateWithLifecycle()
             val wakeToken by tvOverlayWake.collectAsStateWithLifecycle()
 
@@ -178,7 +188,16 @@ class MainActivity : ComponentActivity() {
             var searchQuery by remember { mutableStateOf("") }
             var showPhoneSettings by remember { mutableStateOf(false) }
 
-            val historyItems = remember(libRev, settings.platform) { libraryDb.getHistory(settings.platform) }
+            val localHistoryItems = remember(libRev, settings.platform) { libraryDb.getHistory(settings.platform) }
+            val historyItems = remember(localHistoryItems, cloudHistory) {
+                val merged = LinkedHashMap<String, VideoItem>()
+                localHistoryItems.forEach { merged["${it.platform.storageValue}:${it.id}"] = it }
+                cloudHistory.forEach { remote ->
+                    val k = "${remote.platform.storageValue}:${remote.id}"
+                    if (k !in merged) merged[k] = remote
+                }
+                merged.values.toList()
+            }
             val watchLaterItems = remember(libRev, settings.platform) { libraryDb.getWatchLater(settings.platform) }
             val subChannels = remember(libRev, settings.platform) { libraryDb.getSubscriptions(settings.platform) }
             val searchHistory = remember(libRev, settings.platform) { libraryDb.getSearchHistory(settings.platform) }
@@ -207,12 +226,14 @@ class MainActivity : ComponentActivity() {
                     loadProfile(settings.platform)
                     loadHome(settings.platform)
                     loadSubscriptions(settings.platform)
+                    loadAccountHistory(settings.platform)
                 }
             }
 
             BackHandler(enabled = true) {
                 when {
                     fallback != null -> fallbackWeb.value = null
+                    tvQrTarget != null -> showTvQr.value = null
                     authTarget != null -> authPlatform.value = null
                     expanded -> {
                         if (settings.uiMode == UiMode.TV) {
@@ -232,6 +253,26 @@ class MainActivity : ComponentActivity() {
 
             ForkTubeTheme(platform = settings.platform) {
                 when {
+                    tvQrTarget != null -> {
+                        TvQrLoginDialog(
+                            platform = tvQrTarget!!,
+                            onPaired = {
+                                val target = tvQrTarget!!
+                                showTvQr.value = null
+                                loadProfile(target)
+                                loadHome(target)
+                                loadSubscriptions(target)
+                                loadAccountHistory(target)
+                            },
+                            onOpenWebLogin = {
+                                val target = tvQrTarget!!
+                                showTvQr.value = null
+                                authPlatform.value = target
+                            },
+                            onDismiss = { showTvQr.value = null }
+                        )
+                    }
+
                     authTarget != null -> {
                         AuthDialog(
                             platform = authTarget!!,
@@ -241,6 +282,7 @@ class MainActivity : ComponentActivity() {
                                 loadProfile(target)
                                 loadHome(target)
                                 loadSubscriptions(target)
+                                loadAccountHistory(target)
                             },
                             onDismiss = { authPlatform.value = null }
                         )
@@ -402,6 +444,7 @@ class MainActivity : ComponentActivity() {
                                         onSelect = { tab ->
                                             phoneTab = tab
                                             if (tab == AppTab.SUBSCRIPTIONS) loadSubscriptions(settings.platform)
+                                            if (tab == AppTab.LIBRARY) loadAccountHistory(settings.platform)
                                         },
                                         onOpenSettings = { showPhoneSettings = true }
                                     )
@@ -481,6 +524,7 @@ class MainActivity : ComponentActivity() {
                                             tvSection = sec
                                             activeChannelRef.value = null
                                             if (sec == TvSection.SUBSCRIPTIONS) loadSubscriptions(settings.platform)
+                                            if (sec == TvSection.LIBRARY) loadAccountHistory(settings.platform)
                                         },
                                         onSwitchPlatform = { switchPlatform(it) }
                                     )
@@ -544,6 +588,7 @@ class MainActivity : ComponentActivity() {
                                                         settingsStore.update { it.copy(uiMode = target) }
                                                     },
                                                     onSignIn = { authPlatform.value = settings.platform },
+                                                    onOpenQrLogin = { showTvQr.value = settings.platform },
                                                     onSignOut = { signOutCurrent(settings.platform) },
                                                     onExit = { finish() }
                                                 )
@@ -554,6 +599,58 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                if (pairReq != null) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { pendingPairRequest.value = null },
+                        containerColor = ForkTubeColors.Surface,
+                        titleContentColor = ForkTubeColors.TextPrimary,
+                        textContentColor = ForkTubeColors.TextSecondary,
+                        title = { androidx.compose.material3.Text("Вход на телевизор") },
+                        text = {
+                            androidx.compose.material3.Text(
+                                "Передать вашу сессию ${pairReq!!.platform.displayName} на ТВ (${pairReq!!.host}) по локальной Wi-Fi сети?"
+                            )
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    val req = pairReq!!
+                                    pendingPairRequest.value = null
+                                    lifecycleScope.launch {
+                                        val res = TvQrPairing.pushSessionToTv(req)
+                                        pairStatusMessage.value = if (res.isSuccess) {
+                                            "Вход успешно передан на ТВ"
+                                        } else {
+                                            res.exceptionOrNull()?.localizedMessage ?: "Не удалось подключиться к ТВ"
+                                        }
+                                    }
+                                }
+                            ) { androidx.compose.material3.Text("Передать") }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(onClick = { pendingPairRequest.value = null }) {
+                                androidx.compose.material3.Text("Отмена")
+                            }
+                        }
+                    )
+                }
+
+                if (pairMsg != null) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { pairStatusMessage.value = null },
+                        containerColor = ForkTubeColors.Surface,
+                        titleContentColor = ForkTubeColors.TextPrimary,
+                        textContentColor = ForkTubeColors.TextSecondary,
+                        title = { androidx.compose.material3.Text("QR-вход на ТВ") },
+                        text = { androidx.compose.material3.Text(pairMsg!!) },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(onClick = { pairStatusMessage.value = null }) {
+                                androidx.compose.material3.Text("ОК")
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -647,6 +744,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun loadAccountHistory(platform: VideoPlatform) {
+        lifecycleScope.launch {
+            val res = when (platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchAccountHistory()
+                VideoPlatform.RUTUBE -> rtClient.fetchAccountHistory()
+            }
+            remoteHistory.value = (res as? ApiResult.Success)?.data.orEmpty()
+        }
+    }
+
     private fun runSearch(platform: VideoPlatform, query: String) {
         val clean = query.trim()
         if (clean.isEmpty()) return
@@ -698,10 +805,11 @@ class MainActivity : ComponentActivity() {
                         ?: details.qualities.firstOrNull { it.height in 720..1080 }
                         ?: details.qualities.firstOrNull()
                     if (preferred != null) {
-                        PlayerHub.playStream(
+                        PlayerHub.playWithFallbacks(
                             context = this@MainActivity,
                             item = details.item,
-                            quality = preferred,
+                            qualities = details.qualities,
+                            preferred = preferred,
                             startPositionMs = resumeMs,
                             speed = settingsStore.settings.value.playbackSpeed
                         )
@@ -723,19 +831,21 @@ class MainActivity : ComponentActivity() {
     private fun selectQuality(quality: StreamQuality) {
         val details = videoDetails.value ?: return
         val curPos = PlayerHub.positionMs.value
-        PlayerHub.playStream(
+        PlayerHub.playWithFallbacks(
             context = this,
             item = details.item,
-            quality = quality,
+            qualities = details.qualities,
+            preferred = quality,
             startPositionMs = curPos,
             speed = settingsStore.settings.value.playbackSpeed
         )
     }
 
     private fun signOutCurrent(platform: VideoPlatform) {
-        AccountHelper.signOut {
+        AccountHelper.signOut(this) {
             runOnUiThread {
                 profileState.value = AccountProfile(signedIn = false)
+                remoteHistory.value = emptyList()
                 loadHome(platform)
                 loadSubscriptions(platform)
             }
@@ -745,7 +855,13 @@ class MainActivity : ComponentActivity() {
     private fun handleDeepLink(intent: Intent?) {
         val data = intent?.data ?: return
         if (intent.action != Intent.ACTION_VIEW) return
-        val parsed = extractVideoIdFromUrl(data.toString()) ?: return
+        val raw = data.toString()
+        val pair = TvQrPairing.parsePairUri(raw)
+        if (pair != null) {
+            pendingPairRequest.value = pair
+            return
+        }
+        val parsed = extractVideoIdFromUrl(raw) ?: return
         val (platform, videoId) = parsed
         if (settingsStore.settings.value.platform != platform) {
             settingsStore.update { it.copy(platform = platform) }

@@ -11,21 +11,24 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Native RuTube JSON API + HLS (.m3u8) stream client.
- * Attaches WebView session cookies automatically for authenticated subscriptions & profile.
+ * Sends merged WebView cookies, CSRF token, and optional Bearer token for
+ * personalized recommendations, subscriptions, watch history, and profile.
  */
 class RuTubeApiClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(WebViewCookieJar)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 ) {
     suspend fun fetchHome(page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
-        val urls = listOf(
-            "https://rutube.ru/api/metainfo/top/?page=$page&format=json",
-            "https://rutube.ru/api/video/curated/?page=$page&format=json",
-            "https://rutube.ru/api/search/video/?query=%D0%BD%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8&ordering=-hits&page=$page&format=json"
-        )
+        val urls = buildList {
+            if (AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) {
+                add("https://rutube.ru/api/feeds/recommendations/?page=$page&format=json")
+            }
+            add("https://rutube.ru/api/metainfo/top/?page=$page&format=json")
+            add("https://rutube.ru/api/video/curated/?page=$page&format=json")
+            add("https://rutube.ru/api/search/video/?query=%D0%BD%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8&ordering=-hits&page=$page&format=json")
+        }
         var lastError = "Не удалось загрузить ленту RuTube"
         for (url in urls) {
             val res = getJson(url)
@@ -45,7 +48,30 @@ class RuTubeApiClient(
         }
         val urls = listOf(
             "https://rutube.ru/api/subscription/video/?page=$page&format=json",
-            "https://rutube.ru/api/feeds/subscriptions/?page=$page&format=json"
+            "https://rutube.ru/api/feeds/subscriptions/?page=$page&format=json",
+            "https://rutube.ru/api/my/subscriptions/videos/?page=$page&format=json"
+        )
+        var lastError: ApiResult.Error? = null
+        for (url in urls) {
+            val res = getJson(url)
+            if (res is ApiResult.Success) {
+                val items = parseRuTubeVideoList(res.data)
+                if (items.isNotEmpty()) return@withContext ApiResult.Success(items)
+            } else if (res is ApiResult.Error) {
+                lastError = res
+            }
+        }
+        lastError ?: ApiResult.Success(emptyList())
+    }
+
+    suspend fun fetchAccountHistory(page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
+        if (!AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) {
+            return@withContext ApiResult.Success(emptyList())
+        }
+        val urls = listOf(
+            "https://rutube.ru/api/video/history/?page=$page&format=json",
+            "https://rutube.ru/api/history/?page=$page&format=json",
+            "https://rutube.ru/api/user/history/?page=$page&format=json"
         )
         for (url in urls) {
             val res = getJson(url)
@@ -86,22 +112,26 @@ class RuTubeApiClient(
 
     suspend fun fetchAccountProfile(): AccountProfile = withContext(Dispatchers.IO) {
         if (!AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) return@withContext AccountProfile(signedIn = false)
-        val res = getJson("https://rutube.ru/api/accounts/visitor/?format=json")
-        if (res is ApiResult.Success) {
-            val obj = res.data
-            val name = obj.optString("name")
-                .ifBlank { obj.optString("username") }
-                .ifBlank { obj.optString("email") }
-            val avatar = obj.optString("avatar_url")
-                .ifBlank { obj.optJSONObject("avatar")?.optString("url").orEmpty() }
-            val isAuth = obj.optBoolean("is_authenticated", true) && (obj.optLong("id", 0L) > 0L || name.isNotBlank())
-            if (isAuth) {
-                return@withContext AccountProfile(
-                    signedIn = true,
-                    displayName = name.ifBlank { "RuTube аккаунт" },
-                    subtitle = "Сессия активна",
-                    avatarUrl = avatar
-                )
+        for (url in listOf(
+            "https://rutube.ru/api/accounts/visitor/?format=json",
+            "https://rutube.ru/api/profile/user/?format=json"
+        )) {
+            val res = getJson(url)
+            if (res is ApiResult.Success) {
+                val obj = res.data
+                val name = obj.optString("name")
+                    .ifBlank { obj.optString("username") }
+                    .ifBlank { obj.optString("email") }
+                val avatar = obj.optString("avatar_url")
+                    .ifBlank { obj.optJSONObject("avatar")?.optString("url").orEmpty() }
+                if (name.isNotBlank() || obj.optLong("id", 0L) > 0L) {
+                    return@withContext AccountProfile(
+                        signedIn = true,
+                        displayName = name.ifBlank { "RuTube аккаунт" },
+                        subtitle = "Сессия активна",
+                        avatarUrl = avatar
+                    )
+                }
             }
         }
         AccountProfile(signedIn = true, displayName = "RuTube аккаунт", subtitle = "Сессия активна")
@@ -165,13 +195,27 @@ class RuTubeApiClient(
     }
 
     private fun getJson(url: String): ApiResult<JSONObject> = runCatching {
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", DESKTOP_UA)
             .header("Referer", "https://rutube.ru/")
+            .header("Origin", "https://rutube.ru")
             .header("Accept", "application/json")
-            .build()
-        client.newCall(req).execute().use { resp ->
+
+        val rawCookie = WebViewCookieJar.getMergedCookieHeader("https://rutube.ru", "https://www.rutube.ru")
+        if (rawCookie.isNotBlank()) {
+            reqBuilder.header("Cookie", rawCookie)
+        }
+        val csrf = WebViewCookieJar.cookieValue("https://rutube.ru", "csrftoken")
+        if (!csrf.isNullOrBlank()) {
+            reqBuilder.header("X-CSRFToken", csrf)
+        }
+        val bearer = WebViewCookieJar.getRuTubeBearerToken()
+        if (bearer.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $bearer")
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 return ApiResult.Error("RuTube API HTTP ${resp.code}")
@@ -189,8 +233,8 @@ class RuTubeApiClient(
     }
 
     companion object {
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
 
         fun parseRuTubeVideoList(root: JSONObject): List<VideoItem> {
             val arr = root.optJSONArray("results")
@@ -198,7 +242,9 @@ class RuTubeApiClient(
                 ?: return emptyList()
             val out = LinkedHashMap<String, VideoItem>()
             for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
+                val raw = arr.optJSONObject(i) ?: continue
+                // History endpoints sometimes wrap the video inside a nested "video" object
+                val obj = raw.optJSONObject("video") ?: raw
                 val id = obj.optString("id")
                 if (id.length < 8) continue
                 val title = obj.optString("title")
@@ -232,15 +278,25 @@ class RuTubeApiClient(
         fun parseRuTubePlayOptions(opts: JSONObject): List<StreamQuality> {
             val out = mutableListOf<StreamQuality>()
             val balancer = opts.optJSONObject("video_balancer")
-            val hls = balancer?.optString("m3u8").orEmpty()
-                .ifBlank { balancer?.optString("default").orEmpty() }
-            if (hls.isNotBlank() && (hls.contains(".m3u8") || hls.startsWith("http"))) {
+            val m3u8 = balancer?.optString("m3u8").orEmpty()
+            val def = balancer?.optString("default").orEmpty()
+            if (m3u8.isNotBlank() && m3u8.startsWith("http")) {
                 out += StreamQuality(
                     label = "Авто (HLS)",
-                    url = hls,
+                    url = m3u8,
                     mimeType = "application/x-mpegURL",
                     height = 1080,
                     isHls = true,
+                    userAgent = DESKTOP_UA
+                )
+            }
+            if (def.isNotBlank() && def.startsWith("http") && def != m3u8) {
+                out += StreamQuality(
+                    label = "Резервный (HLS)",
+                    url = def,
+                    mimeType = "application/x-mpegURL",
+                    height = 720,
+                    isHls = def.contains(".m3u8"),
                     userAgent = DESKTOP_UA
                 )
             }

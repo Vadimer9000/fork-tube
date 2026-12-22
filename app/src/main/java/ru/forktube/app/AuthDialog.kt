@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import ru.forktube.core.AccountHelper
@@ -26,7 +27,9 @@ import ru.forktube.core.AdBlockEngine
 import ru.forktube.core.ForkTubeColors
 import ru.forktube.core.LocalPlatformAccent
 import ru.forktube.core.PlatformRoutes
+import ru.forktube.core.RuTubeApiClient
 import ru.forktube.core.VideoPlatform
+import ru.forktube.core.WebViewCookieJar
 
 /**
  * Dedicated one-time Sign-In modal strictly for Google/YouTube or RuTube authentication.
@@ -40,12 +43,53 @@ fun AuthDialog(
     onAuthenticated: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val accent = LocalPlatformAccent.current
     var detectedSignedIn by remember { mutableStateOf(AccountHelper.isSignedIn(platform)) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val loginUrl = remember(platform) {
         when (platform) {
             VideoPlatform.YOUTUBE -> PlatformRoutes.YT_PHONE_SIGN_IN
             VideoPlatform.RUTUBE -> "https://rutube.ru/"
+        }
+    }
+
+    fun captureRuTubeTokenAndFinish() {
+        val wv = webViewRef
+        if (platform == VideoPlatform.RUTUBE && wv != null) {
+            val js = """
+                (function() {
+                    try {
+                        var keys = ['access_token', 'token', 'authToken', 'jwt', 'rt_token', 'auth_token'];
+                        for (var i = 0; i < keys.length; i++) {
+                            var v = localStorage.getItem(keys[i]);
+                            if (v && v.length > 20) return v.replace(/^"|"$/g, '');
+                        }
+                        for (var j = 0; j < localStorage.length; j++) {
+                            var k = localStorage.key(j) || '';
+                            if (k.toLowerCase().indexOf('token') !== -1 || k.toLowerCase().indexOf('jwt') !== -1) {
+                                var val = localStorage.getItem(k);
+                                if (val && val.length > 24 && val.indexOf('eyJ') !== -1) {
+                                    var m = val.match(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/);
+                                    if (m) return m[0];
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    return '';
+                })();
+            """.trimIndent()
+            wv.evaluateJavascript(js) { raw ->
+                val clean = raw?.trim()?.trim('"').orEmpty()
+                if (clean.length > 20 && clean != "null") {
+                    WebViewCookieJar.setRuTubeBearerToken(context, clean)
+                }
+                AccountHelper.flush()
+                onAuthenticated()
+            }
+        } else {
+            AccountHelper.flush()
+            onAuthenticated()
         }
     }
 
@@ -83,10 +127,7 @@ fun AuthDialog(
                         )
                     }
                     Button(
-                        onClick = {
-                            AccountHelper.flush()
-                            onAuthenticated()
-                        },
+                        onClick = { captureRuTubeTokenAndFinish() },
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (detectedSignedIn) accent else ForkTubeColors.SurfaceElevated,
@@ -115,7 +156,11 @@ fun AuthDialog(
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            userAgentString = userAgentString.replace("; wv", "")
+                            userAgentString = if (platform == VideoPlatform.RUTUBE) {
+                                RuTubeApiClient.DESKTOP_UA
+                            } else {
+                                userAgentString.replace("; wv", "")
+                            }
                         }
                         webChromeClient = WebChromeClient()
                         webViewClient = object : WebViewClient() {
@@ -125,6 +170,7 @@ fun AuthDialog(
                                 detectedSignedIn = AccountHelper.isSignedIn(platform)
                             }
                         }
+                        webViewRef = this
                         loadUrl(loginUrl)
                     }
                 },

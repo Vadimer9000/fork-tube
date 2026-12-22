@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -13,6 +15,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -25,14 +28,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import ru.forktube.core.StreamQuality
 import ru.forktube.core.VideoItem
 import ru.forktube.core.VideoPlatform
+import ru.forktube.core.WebViewCookieJar
 
 /**
  * Shared singleton managing the single native ExoPlayer instance + reactive playback state,
  * backed by [NativePlaybackService] (Media3 MediaSessionService) for true background audio.
+ * Automatically falls back across available stream qualities on HTTP 403/404 errors.
  */
 @OptIn(UnstableApi::class)
 object PlayerHub {
     private var exoPlayer: ExoPlayer? = null
+    private var appContext: Context? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var fallbackQueue: List<StreamQuality> = emptyList()
+    private var activeIndex: Int = 0
+    private var activeSpeed: Float = 1.0f
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -56,6 +67,7 @@ object PlayerHub {
     val activeVideo: StateFlow<VideoItem?> = _activeVideo.asStateFlow()
 
     fun getOrCreatePlayer(context: Context): ExoPlayer {
+        appContext = context.applicationContext
         exoPlayer?.let { return it }
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -77,12 +89,52 @@ object PlayerHub {
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        _errorMessage.value = "Ошибка воспроизведения (${error.errorCodeName})"
+                        val isBadHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                        val nextIdx = activeIndex + 1
+                        val ctx = appContext
+                        val item = _activeVideo.value
+                        if (isBadHttp && ctx != null && item != null && nextIdx < fallbackQueue.size) {
+                            val resumeAt = player.currentPosition.coerceAtLeast(0L)
+                            activeIndex = nextIdx
+                            val fallbackQuality = fallbackQueue[nextIdx]
+                            mainHandler.post {
+                                loadStreamInternal(ctx, item, fallbackQuality, resumeAt, activeSpeed)
+                            }
+                            return
+                        }
+
+                        val httpCause = generateSequence<Throwable>(error.cause) { it.cause }
+                            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                            .firstOrNull()
+                        val detail = if (httpCause != null) {
+                            "HTTP ${httpCause.responseCode}"
+                        } else {
+                            error.errorCodeName
+                        }
+                        _errorMessage.value = "Ошибка воспроизведения ($detail). Нажмите «Веб-плеер»."
                         _isBuffering.value = false
                     }
                 })
                 exoPlayer = player
             }
+    }
+
+    fun playWithFallbacks(
+        context: Context,
+        item: VideoItem,
+        qualities: List<StreamQuality>,
+        preferred: StreamQuality,
+        startPositionMs: Long = 0L,
+        speed: Float = 1.0f
+    ) {
+        val ordered = buildList {
+            add(preferred)
+            qualities.forEach { if (it.url != preferred.url) add(it) }
+        }
+        fallbackQueue = ordered
+        activeIndex = 0
+        activeSpeed = speed.coerceIn(0.5f, 2.5f)
+        loadStreamInternal(context, item, preferred, startPositionMs, activeSpeed)
     }
 
     fun playStream(
@@ -92,19 +144,40 @@ object PlayerHub {
         startPositionMs: Long = 0L,
         speed: Float = 1.0f
     ) {
+        playWithFallbacks(context, item, listOf(quality), quality, startPositionMs, speed)
+    }
+
+    private fun loadStreamInternal(
+        context: Context,
+        item: VideoItem,
+        quality: StreamQuality,
+        startPositionMs: Long,
+        speed: Float
+    ) {
         val player = getOrCreatePlayer(context)
         _errorMessage.value = null
         _isBuffering.value = true
         _activeVideo.value = item
         _currentQuality.value = quality
 
-        val referer = when (item.platform) {
-            VideoPlatform.RUTUBE -> "https://rutube.ru/"
-            VideoPlatform.YOUTUBE -> "https://www.youtube.com/"
+        val headers = LinkedHashMap<String, String>()
+        when (item.platform) {
+            VideoPlatform.RUTUBE -> {
+                headers["Referer"] = "https://rutube.ru/"
+                headers["Origin"] = "https://rutube.ru"
+                val rtCookie = WebViewCookieJar.getMergedCookieHeader("https://rutube.ru", "https://www.rutube.ru")
+                if (rtCookie.isNotBlank()) headers["Cookie"] = rtCookie
+            }
+            VideoPlatform.YOUTUBE -> {
+                // Important: YouTube IOS / ANDROID_VR / ANDROID stream URLs reject requests with web Referer (HTTP 403).
+                headers["Accept-Language"] = "ru-RU,ru;q=0.9,en;q=0.8"
+            }
         }
-        val headers = mapOf("Referer" to referer)
+
         val dsFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(headers)
             .apply {
                 quality.userAgent?.takeIf { it.isNotBlank() }?.let { setUserAgent(it) }
@@ -143,10 +216,8 @@ object PlayerHub {
         player.prepare()
         player.playWhenReady = true
 
-        // Start foreground MediaSessionService for background audio & lock-screen controls
         runCatching {
-            val intent = Intent(context, NativePlaybackService::class.java)
-            context.startService(intent)
+            context.startService(Intent(context, NativePlaybackService::class.java))
         }
     }
 
@@ -181,12 +252,15 @@ object PlayerHub {
     }
 
     fun setSpeed(speed: Float) {
-        exoPlayer?.setPlaybackSpeed(speed.coerceIn(0.5f, 2.5f))
+        activeSpeed = speed.coerceIn(0.5f, 2.5f)
+        exoPlayer?.setPlaybackSpeed(activeSpeed)
     }
 
     fun stopAndClear() {
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
+        fallbackQueue = emptyList()
+        activeIndex = 0
         _activeVideo.value = null
         _currentQuality.value = null
         _isPlaying.value = false
@@ -199,6 +273,7 @@ object PlayerHub {
     fun release() {
         exoPlayer?.release()
         exoPlayer = null
+        fallbackQueue = emptyList()
         _activeVideo.value = null
         _currentQuality.value = null
         _isPlaying.value = false
@@ -206,10 +281,6 @@ object PlayerHub {
     }
 }
 
-/**
- * Media3 foreground service providing lock-screen controls, notification playback controls,
- * Bluetooth/TV media keys, and background audio playback.
- */
 @OptIn(UnstableApi::class)
 class NativePlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
