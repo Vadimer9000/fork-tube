@@ -1,7 +1,6 @@
 package ru.forktube.app
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.Context
@@ -9,22 +8,11 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -34,50 +22,66 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.forktube.core.AccountHelper
-import ru.forktube.core.AdBlockEngine
+import ru.forktube.core.AccountProfile
+import ru.forktube.core.ApiResult
+import ru.forktube.core.ChannelDetails
+import ru.forktube.core.ChannelRef
 import ru.forktube.core.ForkTubeColors
 import ru.forktube.core.ForkTubeTheme
-import ru.forktube.core.PlatformRoutes
+import ru.forktube.core.LocalLibraryDb
+import ru.forktube.core.RuTubeApiClient
 import ru.forktube.core.SettingsStore
 import ru.forktube.core.SponsorBlockClient
 import ru.forktube.core.SponsorSegment
+import ru.forktube.core.StreamQuality
 import ru.forktube.core.UiMode
+import ru.forktube.core.VideoDetails
+import ru.forktube.core.VideoItem
 import ru.forktube.core.VideoPlatform
-import java.io.ByteArrayInputStream
+import ru.forktube.core.YouTubeInnerTubeClient
+import ru.forktube.core.extractVideoIdFromUrl
 
 class MainActivity : ComponentActivity() {
     private lateinit var settingsStore: SettingsStore
-    private val adBlock = AdBlockEngine()
+    private lateinit var libraryDb: LocalLibraryDb
+    private val ytClient = YouTubeInnerTubeClient()
+    private val rtClient = RuTubeApiClient()
     private val sponsorBlock = SponsorBlockClient()
 
-    private var webView: BackgroundAwareWebView? = null
-    private var defaultUserAgent: String = ""
+    private val homeFeed = MutableStateFlow<ApiResult<List<VideoItem>>?>(null)
+    private val homeLoading = MutableStateFlow(false)
+    private val subsFeed = MutableStateFlow<ApiResult<List<VideoItem>>?>(null)
+    private val subsLoading = MutableStateFlow(false)
+    private val searchResults = MutableStateFlow<ApiResult<List<VideoItem>>?>(null)
+    private val searchLoading = MutableStateFlow(false)
+    private val channelDetails = MutableStateFlow<ApiResult<ChannelDetails>?>(null)
+    private val channelLoading = MutableStateFlow(false)
+    private val activeChannelRef = MutableStateFlow<ChannelRef?>(null)
 
-    private val currentVideoId = MutableStateFlow("")
-    private val currentTitle = MutableStateFlow("ForkTube")
-    private val isPlaying = MutableStateFlow(false)
-    private val isSignedIn = MutableStateFlow(false)
+    private val profileState = MutableStateFlow(AccountProfile())
+
+    private val videoDetails = MutableStateFlow<VideoDetails?>(null)
+    private val videoLoading = MutableStateFlow(false)
+    private val videoError = MutableStateFlow<String?>(null)
+    private val playerExpanded = MutableStateFlow(false)
+
+    private val authPlatform = MutableStateFlow<VideoPlatform?>(null)
+    private val fallbackWeb = MutableStateFlow<Pair<String, String>?>(null)
     private val inPipMode = MutableStateFlow(false)
-    private val showTvMenu = MutableStateFlow(false)
-    private val showSearch = MutableStateFlow(false)
-    private val pendingUrl = MutableStateFlow<String?>(null)
-
-    private val fullscreenView = MutableStateFlow<View?>(null)
-    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private val tvOverlayWake = MutableStateFlow(0)
 
     @Volatile private var activeSegments: List<SponsorSegment> = emptyList()
     private val skippedSegmentIds = HashSet<String>()
@@ -89,7 +93,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
-        isSignedIn.value = AccountHelper.isSignedIn(settingsStore.settings.value.platform)
+        libraryDb = LocalLibraryDb(this)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -104,591 +108,665 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        handleDeepLink(intent)
+        val detectedTv = isTelevisionDevice()
 
-        BackgroundPlaybackService.controlCallback = { action ->
-            runOnUiThread {
-                when (action) {
-                    BackgroundPlaybackService.ControlAction.PLAY -> evalJs("window.__forkTubePlay && window.__forkTubePlay();")
-                    BackgroundPlaybackService.ControlAction.PAUSE -> evalJs("window.__forkTubePause && window.__forkTubePause();")
-                    BackgroundPlaybackService.ControlAction.STOP -> {
-                        evalJs("window.__forkTubePause && window.__forkTubePause();")
-                        isPlaying.value = false
+        // Progress sync + SponsorBlock auto-skip + local watch position save loop
+        lifecycleScope.launch {
+            var tick = 0
+            while (true) {
+                delay(500L)
+                PlayerHub.syncProgress()
+                val video = PlayerHub.activeVideo.value
+                val playing = PlayerHub.isPlaying.value
+                val posMs = PlayerHub.positionMs.value
+                if (video != null && playing) {
+                    if (video.platform == VideoPlatform.YOUTUBE &&
+                        settingsStore.settings.value.sponsorBlockEnabled
+                    ) {
+                        val posSec = posMs / 1000.0
+                        val match = activeSegments.firstOrNull { seg ->
+                            seg.uuid !in skippedSegmentIds && posSec >= seg.startSec && posSec < seg.endSec - 0.5
+                        }
+                        if (match != null) {
+                            skippedSegmentIds += match.uuid
+                            PlayerHub.seekTo((match.endSec * 1000.0).toLong())
+                        }
+                    }
+                    tick++
+                    if (tick % 10 == 0) {
+                        libraryDb.updateHistoryPosition(video.platform, video.id, posMs)
                     }
                 }
             }
         }
 
-        val detectedTv = isTelevisionDevice()
+        handleDeepLink(intent)
 
         setContent {
             val settings by settingsStore.settings.collectAsStateWithLifecycle()
-            val blockedCount by adBlock.blockedCount.collectAsStateWithLifecycle()
-            val signedIn by isSignedIn.collectAsStateWithLifecycle()
-            val pip by inPipMode.collectAsStateWithLifecycle()
-            val playing by isPlaying.collectAsStateWithLifecycle()
-            val videoId by currentVideoId.collectAsStateWithLifecycle()
-            val tvMenuVisible by showTvMenu.collectAsStateWithLifecycle()
-            val searchVisible by showSearch.collectAsStateWithLifecycle()
-            val customFsView by fullscreenView.collectAsStateWithLifecycle()
-            var showPhoneSheet by remember { mutableStateOf(false) }
+            val libRev by libraryDb.revision.collectAsStateWithLifecycle()
+            val profile by profileState.collectAsStateWithLifecycle()
+            val homeState by homeFeed.collectAsStateWithLifecycle()
+            val isHomeLoading by homeLoading.collectAsStateWithLifecycle()
+            val subsState by subsFeed.collectAsStateWithLifecycle()
+            val isSubsLoading by subsLoading.collectAsStateWithLifecycle()
+            val searchState by searchResults.collectAsStateWithLifecycle()
+            val isSearchLoading by searchLoading.collectAsStateWithLifecycle()
+            val chState by channelDetails.collectAsStateWithLifecycle()
+            val isChLoading by channelLoading.collectAsStateWithLifecycle()
+            val chRef by activeChannelRef.collectAsStateWithLifecycle()
 
-            // Sync orientation, keep-screen-on, and background service with active UI mode
-            LaunchedEffect(settings.uiMode) {
+            val activeDetails by videoDetails.collectAsStateWithLifecycle()
+            val isVideoLoading by videoLoading.collectAsStateWithLifecycle()
+            val detailsErr by videoError.collectAsStateWithLifecycle()
+            val expanded by playerExpanded.collectAsStateWithLifecycle()
+            val activeVideo by PlayerHub.activeVideo.collectAsStateWithLifecycle()
+            val isPlaying by PlayerHub.isPlaying.collectAsStateWithLifecycle()
+            val isBuffering by PlayerHub.isBuffering.collectAsStateWithLifecycle()
+            val positionMs by PlayerHub.positionMs.collectAsStateWithLifecycle()
+            val durationMs by PlayerHub.durationMs.collectAsStateWithLifecycle()
+            val playerErr by PlayerHub.errorMessage.collectAsStateWithLifecycle()
+            val selectedQuality by PlayerHub.currentQuality.collectAsStateWithLifecycle()
+
+            val pip by inPipMode.collectAsStateWithLifecycle()
+            val authTarget by authPlatform.collectAsStateWithLifecycle()
+            val fallback by fallbackWeb.collectAsStateWithLifecycle()
+            val wakeToken by tvOverlayWake.collectAsStateWithLifecycle()
+
+            var phoneTab by remember { mutableStateOf(AppTab.HOME) }
+            var tvSection by remember { mutableStateOf(TvSection.HOME) }
+            var searchQuery by remember { mutableStateOf("") }
+            var showPhoneSettings by remember { mutableStateOf(false) }
+
+            val historyItems = remember(libRev, settings.platform) { libraryDb.getHistory(settings.platform) }
+            val watchLaterItems = remember(libRev, settings.platform) { libraryDb.getWatchLater(settings.platform) }
+            val subChannels = remember(libRev, settings.platform) { libraryDb.getSubscriptions(settings.platform) }
+            val searchHistory = remember(libRev, settings.platform) { libraryDb.getSearchHistory(settings.platform) }
+            val watchLaterIds = remember(watchLaterItems) {
+                watchLaterItems.map { "${it.platform.storageValue}:${it.id}" }.toSet()
+            }
+
+            // Load feed + profile whenever platform or uiMode becomes active
+            LaunchedEffect(settings.uiMode, settings.platform) {
                 when (settings.uiMode) {
                     UiMode.TV -> {
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        BackgroundPlaybackService.stop(this@MainActivity)
                         setSystemBarsHidden(true)
                     }
-                    UiMode.PHONE -> {
-                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        setSystemBarsHidden(false)
-                    }
-                    UiMode.UNSET -> {
+                    else -> {
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         setSystemBarsHidden(false)
                     }
                 }
-                showTvMenu.value = false
-                showSearch.value = false
-                showPhoneSheet = false
-            }
-
-            // Live-update injected script flags when settings change
-            LaunchedEffect(
-                settings.adBlockEnabled,
-                settings.backgroundPlayEnabled,
-                settings.playbackSpeed,
-                settings.tvSpatialNav,
-                settings.uiMode,
-                settings.platform
-            ) {
-                val bgAllowed = settings.uiMode == UiMode.PHONE && settings.backgroundPlayEnabled
-                val spatial = settings.uiMode == UiMode.TV &&
-                    settings.platform == VideoPlatform.RUTUBE &&
-                    settings.tvSpatialNav
-                webView?.keepPlayingInBackground = bgAllowed
-                evalJs(
-                    AdBlockEngine.buildInjectedScript(
-                        adBlockEnabled = settings.adBlockEnabled,
-                        keepPlayingInBackground = bgAllowed,
-                        playbackSpeed = settings.playbackSpeed,
-                        enableSpatialNav = spatial
-                    )
-                )
-                if (!bgAllowed) {
-                    BackgroundPlaybackService.stop(this@MainActivity)
+                if (settings.uiMode != UiMode.UNSET) {
+                    searchResults.value = null
+                    searchQuery = ""
+                    activeChannelRef.value = null
+                    loadProfile(settings.platform)
+                    loadHome(settings.platform)
+                    loadSubscriptions(settings.platform)
                 }
             }
 
             BackHandler(enabled = true) {
                 when {
-                    customFsView != null -> exitFullscreen()
-                    searchVisible -> showSearch.value = false
-                    tvMenuVisible -> showTvMenu.value = false
-                    showPhoneSheet -> showPhoneSheet = false
-                    webView?.canGoBack() == true -> webView?.goBack()
-                    settings.uiMode == UiMode.TV -> showTvMenu.value = true
+                    fallback != null -> fallbackWeb.value = null
+                    authTarget != null -> authPlatform.value = null
+                    expanded -> {
+                        if (settings.uiMode == UiMode.TV) {
+                            playerExpanded.value = false
+                            PlayerHub.pause()
+                        } else {
+                            playerExpanded.value = false
+                        }
+                    }
+                    chRef != null -> activeChannelRef.value = null
+                    showPhoneSettings -> showPhoneSettings = false
+                    settings.uiMode == UiMode.PHONE && phoneTab != AppTab.HOME -> phoneTab = AppTab.HOME
+                    settings.uiMode == UiMode.TV && tvSection != TvSection.HOME -> tvSection = TvSection.HOME
                     else -> finish()
                 }
             }
 
             ForkTubeTheme(platform = settings.platform) {
-                when (settings.uiMode) {
-                    UiMode.UNSET -> {
+                when {
+                    authTarget != null -> {
+                        AuthDialog(
+                            platform = authTarget!!,
+                            onAuthenticated = {
+                                val target = authTarget!!
+                                authPlatform.value = null
+                                loadProfile(target)
+                                loadHome(target)
+                                loadSubscriptions(target)
+                            },
+                            onDismiss = { authPlatform.value = null }
+                        )
+                    }
+
+                    fallback != null -> {
+                        FallbackWebPlayerDialog(
+                            title = fallback!!.first,
+                            url = fallback!!.second,
+                            onDismiss = { fallbackWeb.value = null }
+                        )
+                    }
+
+                    settings.uiMode == UiMode.UNSET -> {
                         ModeSelectorScreen(
                             detectedTv = detectedTv,
                             initialPlatform = settings.platform,
                             onConfirm = { mode, platform ->
                                 settingsStore.update { it.copy(uiMode = mode, platform = platform) }
-                                isSignedIn.value = AccountHelper.isSignedIn(platform)
                             }
                         )
                     }
 
-                    UiMode.PHONE -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(ForkTubeColors.Background)
-                                .then(if (pip || customFsView != null) Modifier else Modifier.statusBarsPadding())
-                        ) {
-                            Column(Modifier.fillMaxSize()) {
-                                key(settings.uiMode, settings.platform) {
-                                    val initialUrl = remember(settings.uiMode, settings.platform) {
-                                        consumeInitialUrl(settings.platform, settings.uiMode)
-                                    }
-                                    AndroidView(
-                                        factory = { ctx -> createWebView(ctx, initialUrl, settings.uiMode, settings.platform) },
-                                        modifier = Modifier.weight(1f).fillMaxWidth()
-                                    )
-                                }
-
-                                if (!pip && customFsView == null) {
-                                    PhoneBottomBar(
-                                        adBlockActive = settings.adBlockEnabled,
-                                        blockedCount = blockedCount,
-                                        onHome = { webView?.loadUrl(PlatformRoutes.home(settings.platform, UiMode.PHONE)) },
-                                        onShorts = { webView?.loadUrl(PlatformRoutes.shorts(settings.platform, UiMode.PHONE)) },
-                                        onSearch = { showSearch.value = true },
-                                        onSubscriptions = { webView?.loadUrl(PlatformRoutes.subscriptions(settings.platform, UiMode.PHONE)) },
-                                        onMenu = {
-                                            isSignedIn.value = AccountHelper.isSignedIn(settings.platform)
-                                            showPhoneSheet = true
-                                        }
-                                    )
-                                }
-                            }
-
-                            if (searchVisible) {
-                                PhoneSearchOverlay(
-                                    platform = settings.platform,
-                                    onSubmit = { q ->
-                                        showSearch.value = false
-                                        webView?.loadUrl(PlatformRoutes.search(settings.platform, UiMode.PHONE, q))
-                                    },
-                                    onDismiss = { showSearch.value = false }
-                                )
-                            }
-
-                            if (showPhoneSheet) {
-                                PhoneSettingsSheet(
-                                    settings = settings,
-                                    blockedCount = blockedCount,
-                                    signedIn = signedIn,
-                                    canPip = playing && videoId.isNotBlank(),
-                                    onToggle = { updater -> settingsStore.update(updater) },
-                                    onSwitchPlatform = { target ->
-                                        showPhoneSheet = false
-                                        switchPlatform(target)
-                                    },
-                                    onSwitchUiMode = { target ->
-                                        showPhoneSheet = false
-                                        switchUiMode(target)
-                                    },
-                                    onOpenLibrary = {
-                                        showPhoneSheet = false
-                                        webView?.loadUrl(PlatformRoutes.library(settings.platform, UiMode.PHONE))
-                                    },
-                                    onReload = {
-                                        showPhoneSheet = false
-                                        webView?.reload()
-                                    },
-                                    onSignIn = {
-                                        showPhoneSheet = false
-                                        webView?.loadUrl(PlatformRoutes.signIn(settings.platform, UiMode.PHONE))
-                                    },
-                                    onSignOut = {
-                                        showPhoneSheet = false
-                                        AccountHelper.signOut {
-                                            runOnUiThread {
-                                                isSignedIn.value = false
-                                                webView?.loadUrl(PlatformRoutes.home(settings.platform, UiMode.PHONE))
-                                            }
-                                        }
-                                    },
-                                    onResetAdCounter = { adBlock.resetCounter() },
-                                    onPip = {
-                                        showPhoneSheet = false
-                                        enterPip()
-                                    },
+                    settings.uiMode == UiMode.PHONE -> {
+                        Box(modifier = Modifier.fillMaxSize().background(ForkTubeColors.Background)) {
+                            if (expanded) {
+                                val curItem = activeDetails?.item ?: activeVideo
+                                PhoneVideoPlayerScreen(
+                                    details = activeDetails,
+                                    isLoadingDetails = isVideoLoading,
+                                    detailsError = detailsErr,
+                                    isPlaying = isPlaying,
+                                    isBuffering = isBuffering,
+                                    positionMs = positionMs,
+                                    durationMs = durationMs,
+                                    playerError = playerErr,
+                                    selectedQuality = selectedQuality,
+                                    playbackSpeed = settings.playbackSpeed,
+                                    isSubscribed = curItem != null && libraryDb.isSubscribed(curItem.platform, curItem.channelId),
+                                    inWatchLater = curItem != null && libraryDb.isInWatchLater(curItem.platform, curItem.id),
+                                    inPipMode = pip,
+                                    watchLaterIds = watchLaterIds,
+                                    onMinimize = { playerExpanded.value = false },
+                                    onRetry = { curItem?.let { openVideo(it) } },
+                                    onSelectQuality = { q -> selectQuality(q) },
                                     onSetSpeed = { spd ->
                                         settingsStore.update { it.copy(playbackSpeed = spd) }
-                                        evalJs("window.__forkTubeSetSpeed && window.__forkTubeSetSpeed($spd);")
+                                        PlayerHub.setSpeed(spd)
                                     },
-                                    onDismiss = { showPhoneSheet = false }
+                                    onToggleSubscribe = { ref ->
+                                        libraryDb.toggleSubscription(ref)
+                                    },
+                                    onToggleWatchLater = { item -> libraryDb.toggleWatchLater(item) },
+                                    onOpenChannel = { ref ->
+                                        playerExpanded.value = false
+                                        openChannel(ref)
+                                    },
+                                    onOpenRelated = { rel -> openVideo(rel) },
+                                    onEnterPip = { enterPip() },
+                                    onOpenFallbackWeb = { title, url ->
+                                        PlayerHub.pause()
+                                        fallbackWeb.value = title to url
+                                    }
                                 )
+                            } else if (chRef != null) {
+                                PhoneChannelScreen(
+                                    details = chState,
+                                    isLoading = isChLoading,
+                                    isSubscribed = libraryDb.isSubscribed(chRef!!.platform, chRef!!.id),
+                                    watchLaterIds = watchLaterIds,
+                                    onBack = { activeChannelRef.value = null },
+                                    onRetry = { openChannel(chRef!!) },
+                                    onToggleSubscribe = { ref -> libraryDb.toggleSubscription(ref) },
+                                    onVideoClick = { item -> openVideo(item) },
+                                    onToggleWatchLater = { item -> libraryDb.toggleWatchLater(item) }
+                                )
+                            } else {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    PhoneTopHeader(
+                                        platform = settings.platform,
+                                        profile = profile,
+                                        onSwitchPlatform = { switchPlatform(it) },
+                                        onOpenSettings = { showPhoneSettings = true }
+                                    )
+
+                                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                        when (phoneTab) {
+                                            AppTab.HOME -> PhoneFeedList(
+                                                state = homeState,
+                                                isLoading = isHomeLoading,
+                                                watchLaterIds = watchLaterIds,
+                                                emptyTitle = "Лента пуста",
+                                                emptySubtitle = "Попробуйте обновить или войти в аккаунт",
+                                                emptyActionLabel = "Обновить",
+                                                onEmptyAction = { loadHome(settings.platform) },
+                                                onRetry = { loadHome(settings.platform) },
+                                                onVideoClick = { openVideo(it) },
+                                                onChannelClick = { openChannel(it) },
+                                                onToggleWatchLater = { libraryDb.toggleWatchLater(it) }
+                                            )
+
+                                            AppTab.SEARCH -> PhoneSearchTab(
+                                                platform = settings.platform,
+                                                query = searchQuery,
+                                                history = searchHistory,
+                                                results = searchState,
+                                                isLoading = isSearchLoading,
+                                                watchLaterIds = watchLaterIds,
+                                                onQueryChange = { searchQuery = it },
+                                                onSubmit = { q -> runSearch(settings.platform, q) },
+                                                onClearHistory = { libraryDb.clearSearchHistory(settings.platform) },
+                                                onVideoClick = { openVideo(it) },
+                                                onChannelClick = { openChannel(it) },
+                                                onToggleWatchLater = { libraryDb.toggleWatchLater(it) }
+                                            )
+
+                                            AppTab.SUBSCRIPTIONS -> PhoneFeedList(
+                                                state = subsState,
+                                                isLoading = isSubsLoading,
+                                                watchLaterIds = watchLaterIds,
+                                                emptyTitle = if (profile.signedIn) "Нет свежих видео" else "Войдите в ${settings.platform.displayName}",
+                                                emptySubtitle = if (profile.signedIn) "Подпишитесь на каналы или обновите ленту" else "Авторизуйтесь, чтобы видеть ленту подписок, или подписывайтесь локально",
+                                                emptyActionLabel = if (profile.signedIn) "Обновить" else "Войти",
+                                                onEmptyAction = {
+                                                    if (profile.signedIn) loadSubscriptions(settings.platform)
+                                                    else authPlatform.value = settings.platform
+                                                },
+                                                onRetry = { loadSubscriptions(settings.platform) },
+                                                onVideoClick = { openVideo(it) },
+                                                onChannelClick = { openChannel(it) },
+                                                onToggleWatchLater = { libraryDb.toggleWatchLater(it) }
+                                            )
+
+                                            AppTab.LIBRARY -> PhoneLibraryTab(
+                                                history = historyItems,
+                                                watchLater = watchLaterItems,
+                                                channels = subChannels,
+                                                watchLaterIds = watchLaterIds,
+                                                onClearHistory = { libraryDb.clearHistory(settings.platform) },
+                                                onVideoClick = { openVideo(it) },
+                                                onChannelClick = { openChannel(it) },
+                                                onToggleWatchLater = { libraryDb.toggleWatchLater(it) }
+                                            )
+                                        }
+                                    }
+
+                                    if (activeVideo != null) {
+                                        MiniPlayerBar(
+                                            video = activeVideo!!,
+                                            isPlaying = isPlaying,
+                                            onExpand = { playerExpanded.value = true },
+                                            onTogglePlay = { PlayerHub.togglePlayPause() },
+                                            onClose = { PlayerHub.stopAndClear() }
+                                        )
+                                    }
+
+                                    PhoneBottomNavBar(
+                                        activeTab = phoneTab,
+                                        onSelect = { tab ->
+                                            phoneTab = tab
+                                            if (tab == AppTab.SUBSCRIPTIONS) loadSubscriptions(settings.platform)
+                                        },
+                                        onOpenSettings = { showPhoneSettings = true }
+                                    )
+                                }
                             }
 
-                            if (customFsView != null) {
-                                FullscreenHost(customFsView!!)
+                            if (showPhoneSettings) {
+                                PhoneNativeSettingsSheet(
+                                    settings = settings,
+                                    profile = profile,
+                                    onToggle = { settingsStore.update(it) },
+                                    onSwitchPlatform = {
+                                        showPhoneSettings = false
+                                        switchPlatform(it)
+                                    },
+                                    onSwitchUiMode = { target ->
+                                        showPhoneSettings = false
+                                        settingsStore.update { it.copy(uiMode = target) }
+                                    },
+                                    onSignIn = {
+                                        showPhoneSettings = false
+                                        authPlatform.value = settings.platform
+                                    },
+                                    onSignOut = {
+                                        showPhoneSettings = false
+                                        signOutCurrent(settings.platform)
+                                    },
+                                    onDismiss = { showPhoneSettings = false }
+                                )
                             }
                         }
                     }
 
-                    UiMode.TV -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(ForkTubeColors.Background)
-                        ) {
-                            key(settings.uiMode, settings.platform) {
-                                val initialUrl = remember(settings.uiMode, settings.platform) {
-                                    consumeInitialUrl(settings.platform, settings.uiMode)
-                                }
-                                AndroidView(
-                                    factory = { ctx -> createWebView(ctx, initialUrl, settings.uiMode, settings.platform) },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-
-                            if (!tvMenuVisible && !searchVisible && customFsView == null) {
-                                TvCornerBadge(
-                                    platform = settings.platform,
-                                    adBlockActive = settings.adBlockEnabled,
-                                    blockedCount = blockedCount,
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(18.dp),
-                                    onClick = {
-                                        isSignedIn.value = AccountHelper.isSignedIn(settings.platform)
-                                        showTvMenu.value = true
-                                    }
-                                )
-                            }
-
-                            if (tvMenuVisible) {
-                                TvSettingsDrawer(
-                                    settings = settings,
-                                    blockedCount = blockedCount,
-                                    signedIn = signedIn,
-                                    isPlaying = playing,
-                                    onNavigate = { target ->
-                                        showTvMenu.value = false
-                                        when (target) {
-                                            TvNavTarget.HOME -> webView?.loadUrl(PlatformRoutes.home(settings.platform, UiMode.TV))
-                                            TvNavTarget.SEARCH -> showSearch.value = true
-                                            TvNavTarget.SHORTS -> webView?.loadUrl(PlatformRoutes.shorts(settings.platform, UiMode.TV))
-                                            TvNavTarget.SUBSCRIPTIONS -> webView?.loadUrl(PlatformRoutes.subscriptions(settings.platform, UiMode.TV))
-                                            TvNavTarget.LIBRARY -> webView?.loadUrl(PlatformRoutes.library(settings.platform, UiMode.TV))
-                                        }
+                    settings.uiMode == UiMode.TV -> {
+                        Box(modifier = Modifier.fillMaxSize().background(ForkTubeColors.Background)) {
+                            if (expanded) {
+                                val curItem = activeDetails?.item ?: activeVideo
+                                TvVideoPlayerScreen(
+                                    details = activeDetails,
+                                    isLoadingDetails = isVideoLoading,
+                                    detailsError = detailsErr,
+                                    isPlaying = isPlaying,
+                                    isBuffering = isBuffering,
+                                    positionMs = positionMs,
+                                    durationMs = durationMs,
+                                    playerError = playerErr,
+                                    selectedQuality = selectedQuality,
+                                    playbackSpeed = settings.playbackSpeed,
+                                    isSubscribed = curItem != null && libraryDb.isSubscribed(curItem.platform, curItem.channelId),
+                                    inWatchLater = curItem != null && libraryDb.isInWatchLater(curItem.platform, curItem.id),
+                                    overlayWakeToken = wakeToken,
+                                    onClose = {
+                                        playerExpanded.value = false
+                                        PlayerHub.pause()
                                     },
-                                    onTogglePlay = { evalJs("window.__forkTubeTogglePlay && window.__forkTubeTogglePlay();") },
-                                    onSeekBy = { sec -> evalJs("window.__forkTubeSeekBy && window.__forkTubeSeekBy($sec);") },
-                                    onFullscreen = {
-                                        showTvMenu.value = false
-                                        evalJs("window.__forkTubeToggleFullscreen && window.__forkTubeToggleFullscreen();")
-                                    },
+                                    onRetry = { curItem?.let { openVideo(it) } },
+                                    onSelectQuality = { q -> selectQuality(q) },
                                     onSetSpeed = { spd ->
                                         settingsStore.update { it.copy(playbackSpeed = spd) }
-                                        evalJs("window.__forkTubeSetSpeed && window.__forkTubeSetSpeed($spd);")
+                                        PlayerHub.setSpeed(spd)
                                     },
-                                    onSwitchPlatform = { target ->
-                                        showTvMenu.value = false
-                                        switchPlatform(target)
-                                    },
-                                    onSwitchUiMode = { target ->
-                                        showTvMenu.value = false
-                                        switchUiMode(target)
-                                    },
-                                    onToggle = { updater -> settingsStore.update(updater) },
-                                    onSignIn = {
-                                        showTvMenu.value = false
-                                        webView?.loadUrl(PlatformRoutes.signIn(settings.platform, UiMode.TV))
-                                    },
-                                    onSignOut = {
-                                        showTvMenu.value = false
-                                        AccountHelper.signOut {
-                                            runOnUiThread {
-                                                isSignedIn.value = false
-                                                webView?.loadUrl(PlatformRoutes.home(settings.platform, UiMode.TV))
+                                    onToggleSubscribe = { ref -> libraryDb.toggleSubscription(ref) },
+                                    onToggleWatchLater = { item -> libraryDb.toggleWatchLater(item) },
+                                    onOpenRelated = { rel -> openVideo(rel) },
+                                    onOpenFallbackWeb = { title, url ->
+                                        PlayerHub.pause()
+                                        fallbackWeb.value = title to url
+                                    }
+                                )
+                            } else {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    TvNavigationRail(
+                                        activeSection = tvSection,
+                                        platform = settings.platform,
+                                        profile = profile,
+                                        onSelect = { sec ->
+                                            tvSection = sec
+                                            activeChannelRef.value = null
+                                            if (sec == TvSection.SUBSCRIPTIONS) loadSubscriptions(settings.platform)
+                                        },
+                                        onSwitchPlatform = { switchPlatform(it) }
+                                    )
+
+                                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                        if (chRef != null) {
+                                            val ch = (chState as? ApiResult.Success)?.data
+                                            TvVideoGrid(
+                                                title = ch?.name ?: chRef!!.name,
+                                                state = ch?.let { ApiResult.Success(it.videos) },
+                                                isLoading = isChLoading,
+                                                emptyTitle = "Нет видео",
+                                                emptySubtitle = "Канал пока пуст",
+                                                onRetry = { openChannel(chRef!!) },
+                                                onVideoClick = { openVideo(it) }
+                                            )
+                                        } else {
+                                            when (tvSection) {
+                                                TvSection.HOME -> TvVideoGrid(
+                                                    title = "Главная · ${settings.platform.displayName}",
+                                                    state = homeState,
+                                                    isLoading = isHomeLoading,
+                                                    emptyTitle = "Лента пуста",
+                                                    emptySubtitle = "Нажмите «Обновить» или войдите в аккаунт",
+                                                    onRetry = { loadHome(settings.platform) },
+                                                    onVideoClick = { openVideo(it) }
+                                                )
+                                                TvSection.SEARCH -> TvSearchScreen(
+                                                    platform = settings.platform,
+                                                    query = searchQuery,
+                                                    history = searchHistory,
+                                                    results = searchState,
+                                                    isLoading = isSearchLoading,
+                                                    onQueryChange = { searchQuery = it },
+                                                    onSubmit = { q -> runSearch(settings.platform, q) },
+                                                    onVideoClick = { openVideo(it) }
+                                                )
+                                                TvSection.SUBSCRIPTIONS -> TvVideoGrid(
+                                                    title = "Подписки · ${settings.platform.displayName}",
+                                                    state = subsState,
+                                                    isLoading = isSubsLoading,
+                                                    emptyTitle = if (profile.signedIn) "Нет новых видео" else "Войдите в настройках",
+                                                    emptySubtitle = "Или подпишитесь на каналы внутри видео",
+                                                    onRetry = { loadSubscriptions(settings.platform) },
+                                                    onVideoClick = { openVideo(it) }
+                                                )
+                                                TvSection.LIBRARY -> TvLibraryScreen(
+                                                    history = historyItems,
+                                                    watchLater = watchLaterItems,
+                                                    channels = subChannels,
+                                                    onVideoClick = { openVideo(it) },
+                                                    onChannelClick = { openChannel(it) },
+                                                    onClearHistory = { libraryDb.clearHistory(settings.platform) }
+                                                )
+                                                TvSection.SETTINGS -> TvSettingsScreen(
+                                                    settings = settings,
+                                                    profile = profile,
+                                                    onToggle = { settingsStore.update(it) },
+                                                    onSwitchPlatform = { switchPlatform(it) },
+                                                    onSwitchUiMode = { target ->
+                                                        settingsStore.update { it.copy(uiMode = target) }
+                                                    },
+                                                    onSignIn = { authPlatform.value = settings.platform },
+                                                    onSignOut = { signOutCurrent(settings.platform) },
+                                                    onExit = { finish() }
+                                                )
                                             }
                                         }
-                                    },
-                                    onReload = {
-                                        showTvMenu.value = false
-                                        webView?.reload()
-                                    },
-                                    onExit = { finish() },
-                                    onClose = { showTvMenu.value = false }
-                                )
-                            }
-
-                            if (searchVisible) {
-                                TvSearchOverlay(
-                                    platform = settings.platform,
-                                    onSubmit = { q ->
-                                        showSearch.value = false
-                                        webView?.loadUrl(PlatformRoutes.search(settings.platform, UiMode.TV, q))
-                                    },
-                                    onDismiss = { showSearch.value = false }
-                                )
-                            }
-
-                            if (customFsView != null) {
-                                FullscreenHost(customFsView!!)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-
-    @Composable
-    private fun FullscreenHost(view: View) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
-            AndroidView(
-                factory = { view },
-                modifier = Modifier.fillMaxSize()
-            )
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
-            val s = settingsStore.settings.value
+            if (playerExpanded.value && settingsStore.settings.value.uiMode == UiMode.TV) {
+                tvOverlayWake.value = tvOverlayWake.value + 1
+            }
             when (event.keyCode) {
-                KeyEvent.KEYCODE_MENU,
-                KeyEvent.KEYCODE_SETTINGS,
-                KeyEvent.KEYCODE_INFO -> {
-                    if (s.uiMode == UiMode.TV) {
-                        isSignedIn.value = AccountHelper.isSignedIn(s.platform)
-                        showTvMenu.value = !showTvMenu.value
-                        return true
-                    }
-                }
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    evalJs("window.__forkTubeTogglePlay && window.__forkTubeTogglePlay();")
+                    PlayerHub.togglePlayPause()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    evalJs("window.__forkTubePlay && window.__forkTubePlay();")
+                    PlayerHub.getOrCreatePlayer(this).play()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    evalJs("window.__forkTubePause && window.__forkTubePause();")
+                    PlayerHub.pause()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    evalJs("window.__forkTubeSeekBy && window.__forkTubeSeekBy(-10);")
+                    PlayerHub.seekBy(-10_000L)
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    evalJs("window.__forkTubeSeekBy && window.__forkTubeSeekBy(10);")
+                    PlayerHub.seekBy(10_000L)
                     return true
                 }
-            }
-
-            // Spatial D-pad navigation for RuTube on Android TV (YouTube TV handles D-pad natively)
-            val useSpatial = s.uiMode == UiMode.TV &&
-                s.platform == VideoPlatform.RUTUBE &&
-                s.tvSpatialNav &&
-                !showTvMenu.value &&
-                !showSearch.value &&
-                fullscreenView.value == null
-            if (useSpatial) {
-                val handled = when (event.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        evalJs("window.__forkTubeSpatialMove && window.__forkTubeSpatialMove('left');")
-                        true
-                    }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        evalJs("window.__forkTubeSpatialMove && window.__forkTubeSpatialMove('right');")
-                        true
-                    }
-                    KeyEvent.KEYCODE_DPAD_UP -> {
-                        evalJs("window.__forkTubeSpatialMove && window.__forkTubeSpatialMove('up');")
-                        true
-                    }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        evalJs("window.__forkTubeSpatialMove && window.__forkTubeSpatialMove('down');")
-                        true
-                    }
-                    KeyEvent.KEYCODE_DPAD_CENTER,
-                    KeyEvent.KEYCODE_ENTER -> {
-                        evalJs("window.__forkTubeSpatialActivate && window.__forkTubeSpatialActivate();")
-                        true
-                    }
-                    else -> false
-                }
-                if (handled) return true
             }
         }
         return super.dispatchKeyEvent(event)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(
-        ctx: Context,
-        initialUrl: String,
-        uiMode: UiMode,
-        platform: VideoPlatform
-    ): BackgroundAwareWebView {
-        // Release previous WebView if recreating on mode/platform switch
-        webView?.let { prev ->
-            runCatching {
-                prev.stopLoading()
-                prev.removeJavascriptInterface("ForkTubeBridge")
-                prev.destroy()
-            }
-        }
-        activeSegments = emptyList()
-        skippedSegmentIds.clear()
-        currentVideoId.value = ""
-        isPlaying.value = false
-
-        val bgAllowed = uiMode == UiMode.PHONE && settingsStore.settings.value.backgroundPlayEnabled
-        val spatial = uiMode == UiMode.TV && platform == VideoPlatform.RUTUBE && settingsStore.settings.value.tvSpatialNav
-
-        return BackgroundAwareWebView(ctx).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            keepPlayingInBackground = bgAllowed
-            setBackgroundColor(android.graphics.Color.parseColor("#0D0E10"))
-            isFocusable = true
-            isFocusableInTouchMode = true
-            if (uiMode == UiMode.TV) requestFocus()
-
-            val cookies = CookieManager.getInstance()
-            cookies.setAcceptCookie(true)
-            cookies.setAcceptThirdPartyCookies(this, true)
-
-            settings.apply {
-                if (defaultUserAgent.isEmpty()) defaultUserAgent = userAgentString
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                loadWithOverviewMode = true
-                useWideViewPort = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
-                userAgentString = resolveUserAgent(platform, uiMode)
-            }
-
-            addJavascriptInterface(PlaybackBridge(), "ForkTubeBridge")
-
-            webChromeClient = object : WebChromeClient() {
-                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                    if (view == null) return
-                    if (fullscreenView.value != null) {
-                        callback?.onCustomViewHidden()
-                        return
-                    }
-                    fullscreenView.value = view
-                    fullscreenCallback = callback
-                    setSystemBarsHidden(true)
-                }
-
-                override fun onHideCustomView() {
-                    exitFullscreen()
-                }
-            }
-
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val url = request?.url?.toString().orEmpty()
-                    if (adBlock.shouldBlock(url, settingsStore.settings.value.adBlockEnabled)) {
-                        return WebResourceResponse(
-                            "text/plain",
-                            "utf-8",
-                            200,
-                            "OK",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0))
-                        )
-                    }
-                    return super.shouldInterceptRequest(view, request)
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    AccountHelper.flush()
-                    val s = settingsStore.settings.value
-                    isSignedIn.value = AccountHelper.isSignedIn(s.platform)
-                    view?.evaluateJavascript(
-                        AdBlockEngine.buildInjectedScript(
-                            adBlockEnabled = s.adBlockEnabled,
-                            keepPlayingInBackground = s.uiMode == UiMode.PHONE && s.backgroundPlayEnabled,
-                            playbackSpeed = s.playbackSpeed,
-                            enableSpatialNav = s.uiMode == UiMode.TV && s.platform == VideoPlatform.RUTUBE && s.tvSpatialNav
-                        ),
-                        null
-                    )
-                }
-
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val uri = request?.url ?: return false
-                    if (uri.scheme == "http" || uri.scheme == "https") return false
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                    return true
-                }
-            }
-
-            loadUrl(initialUrl)
-            webView = this
-        }
-    }
-
-    private fun resolveUserAgent(platform: VideoPlatform, uiMode: UiMode): String = when {
-        platform == VideoPlatform.YOUTUBE && uiMode == UiMode.TV -> YT_TV_USER_AGENT
-        platform == VideoPlatform.RUTUBE && uiMode == UiMode.TV -> DESKTOP_USER_AGENT
-        else -> defaultUserAgent.replace("; wv", "")
-    }
-
     private fun switchPlatform(target: VideoPlatform) {
         if (settingsStore.settings.value.platform == target) return
         settingsStore.update { it.copy(platform = target) }
-        isSignedIn.value = AccountHelper.isSignedIn(target)
     }
 
-    private fun switchUiMode(target: UiMode) {
-        if (settingsStore.settings.value.uiMode == target) return
-        settingsStore.update { it.copy(uiMode = target) }
-    }
-
-    private fun consumeInitialUrl(platform: VideoPlatform, uiMode: UiMode): String {
-        val pending = pendingUrl.value
-        if (!pending.isNullOrBlank()) {
-            pendingUrl.value = null
-            return PlatformRoutes.normalizeDeepLink(pending, uiMode)
+    private fun loadProfile(platform: VideoPlatform) {
+        lifecycleScope.launch {
+            profileState.value = when (platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchAccountProfile()
+                VideoPlatform.RUTUBE -> rtClient.fetchAccountProfile()
+            }
         }
-        return PlatformRoutes.home(platform, uiMode)
+    }
+
+    private fun loadHome(platform: VideoPlatform) {
+        homeLoading.value = true
+        lifecycleScope.launch {
+            homeFeed.value = when (platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchHome()
+                VideoPlatform.RUTUBE -> rtClient.fetchHome()
+            }
+            homeLoading.value = false
+        }
+    }
+
+    private fun loadSubscriptions(platform: VideoPlatform) {
+        subsLoading.value = true
+        lifecycleScope.launch {
+            val remote = when (platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchSubscriptions()
+                VideoPlatform.RUTUBE -> rtClient.fetchSubscriptions()
+            }
+            val remoteList = (remote as? ApiResult.Success)?.data.orEmpty()
+            if (remoteList.isNotEmpty()) {
+                subsFeed.value = ApiResult.Success(remoteList)
+            } else {
+                // Merge latest uploads from locally subscribed channels (up to 6 channels for speed)
+                val localChannels = libraryDb.getSubscriptions(platform).take(6)
+                val merged = withContext(Dispatchers.IO) {
+                    buildList {
+                        for (ch in localChannels) {
+                            val res = when (platform) {
+                                VideoPlatform.YOUTUBE -> ytClient.fetchChannel(ch.id)
+                                VideoPlatform.RUTUBE -> rtClient.fetchChannel(ch.id)
+                            }
+                            if (res is ApiResult.Success) {
+                                addAll(res.data.videos.take(5))
+                            }
+                        }
+                    }
+                }
+                subsFeed.value = if (merged.isNotEmpty()) ApiResult.Success(merged) else remote
+            }
+            subsLoading.value = false
+        }
+    }
+
+    private fun runSearch(platform: VideoPlatform, query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        libraryDb.recordSearch(platform, clean)
+        searchLoading.value = true
+        lifecycleScope.launch {
+            searchResults.value = when (platform) {
+                VideoPlatform.YOUTUBE -> ytClient.search(clean)
+                VideoPlatform.RUTUBE -> rtClient.search(clean)
+            }
+            searchLoading.value = false
+        }
+    }
+
+    private fun openChannel(ref: ChannelRef) {
+        activeChannelRef.value = ref
+        channelLoading.value = true
+        channelDetails.value = null
+        lifecycleScope.launch {
+            channelDetails.value = when (ref.platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchChannel(ref.id)
+                VideoPlatform.RUTUBE -> rtClient.fetchChannel(ref.id)
+            }
+            channelLoading.value = false
+        }
+    }
+
+    private fun openVideo(item: VideoItem) {
+        val resumeMs = libraryDb.getHistoryPosition(item.platform, item.id)
+        libraryDb.recordHistory(item, resumeMs)
+        videoDetails.value = null
+        videoError.value = null
+        videoLoading.value = true
+        playerExpanded.value = true
+        activeSegments = emptyList()
+        skippedSegmentIds.clear()
+
+        lifecycleScope.launch {
+            val res = when (item.platform) {
+                VideoPlatform.YOUTUBE -> ytClient.fetchVideoDetails(item.id)
+                VideoPlatform.RUTUBE -> rtClient.fetchVideoDetails(item.id)
+            }
+            videoLoading.value = false
+            when (res) {
+                is ApiResult.Success -> {
+                    val details = res.data
+                    videoDetails.value = details
+                    val preferred = details.qualities.firstOrNull { it.isHls }
+                        ?: details.qualities.firstOrNull { it.height in 720..1080 }
+                        ?: details.qualities.firstOrNull()
+                    if (preferred != null) {
+                        PlayerHub.playStream(
+                            context = this@MainActivity,
+                            item = details.item,
+                            quality = preferred,
+                            startPositionMs = resumeMs,
+                            speed = settingsStore.settings.value.playbackSpeed
+                        )
+                    }
+                    if (item.platform == VideoPlatform.YOUTUBE && settingsStore.settings.value.sponsorBlockEnabled) {
+                        activeSegments = sponsorBlock.fetchSegments(
+                            videoId = item.id,
+                            categories = settingsStore.sponsorCategories()
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    videoError.value = res.message
+                }
+            }
+        }
+    }
+
+    private fun selectQuality(quality: StreamQuality) {
+        val details = videoDetails.value ?: return
+        val curPos = PlayerHub.positionMs.value
+        PlayerHub.playStream(
+            context = this,
+            item = details.item,
+            quality = quality,
+            startPositionMs = curPos,
+            speed = settingsStore.settings.value.playbackSpeed
+        )
+    }
+
+    private fun signOutCurrent(platform: VideoPlatform) {
+        AccountHelper.signOut {
+            runOnUiThread {
+                profileState.value = AccountProfile(signedIn = false)
+                loadHome(platform)
+                loadSubscriptions(platform)
+            }
+        }
     }
 
     private fun handleDeepLink(intent: Intent?) {
-        val data: Uri? = intent?.data
-        if (intent?.action != Intent.ACTION_VIEW || data == null) return
-        val raw = data.toString()
-        val detected = PlatformRoutes.detectPlatform(raw) ?: return
-        pendingUrl.value = raw
-        if (settingsStore.settings.value.platform != detected) {
-            settingsStore.update { it.copy(platform = detected) }
+        val data = intent?.data ?: return
+        if (intent.action != Intent.ACTION_VIEW) return
+        val parsed = extractVideoIdFromUrl(data.toString()) ?: return
+        val (platform, videoId) = parsed
+        if (settingsStore.settings.value.platform != platform) {
+            settingsStore.update { it.copy(platform = platform) }
         }
+        openVideo(VideoItem(id = videoId, platform = platform, title = platform.displayName))
     }
 
-    private fun exitFullscreen() {
-        fullscreenCallback?.onCustomViewHidden()
-        fullscreenCallback = null
-        fullscreenView.value = null
-        if (settingsStore.settings.value.uiMode != UiMode.TV) {
-            setSystemBarsHidden(false)
-        }
-    }
-
-    private fun setSystemBarsHidden(hidden: Boolean) {
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (hidden) controller.hide(WindowInsetsCompat.Type.systemBars())
-        else controller.show(WindowInsetsCompat.Type.systemBars())
-    }
-
-    private fun isTelevisionDevice(): Boolean {
-        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
-        return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
-    }
-
-    private fun evalJs(script: String) {
-        webView?.evaluateJavascript(script, null)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val s = settingsStore.settings.value
-        if (s.uiMode == UiMode.PHONE && s.backgroundPlayEnabled && isPlaying.value && currentVideoId.value.isNotBlank()) {
+        if (s.uiMode == UiMode.PHONE &&
+            s.backgroundPlayEnabled &&
+            PlayerHub.isPlaying.value &&
+            playerExpanded.value
+        ) {
             enterPip()
         }
     }
@@ -707,87 +785,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleDeepLink(intent)
-        val pending = pendingUrl.value
-        if (!pending.isNullOrBlank()) {
-            val s = settingsStore.settings.value
-            val normalized = PlatformRoutes.normalizeDeepLink(pending, s.uiMode)
-            pendingUrl.value = null
-            webView?.loadUrl(normalized)
-        }
+    private fun setSystemBarsHidden(hidden: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (hidden) controller.hide(WindowInsetsCompat.Type.systemBars())
+        else controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun isTelevisionDevice(): Boolean {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
     override fun onDestroy() {
-        BackgroundPlaybackService.controlCallback = null
-        if (!isPlaying.value || settingsStore.settings.value.uiMode == UiMode.TV) {
-            BackgroundPlaybackService.stop(this)
+        if (!PlayerHub.isPlaying.value || !settingsStore.settings.value.backgroundPlayEnabled) {
+            PlayerHub.release()
         }
-        webView?.destroy()
-        webView = null
         super.onDestroy()
-    }
-
-    private inner class PlaybackBridge {
-        @JavascriptInterface
-        fun onPlaybackState(platformKey: String, videoId: String, title: String, playing: Boolean) {
-            val cleanTitle = title.ifBlank { "ForkTube" }
-            val changedVideo = videoId != currentVideoId.value
-            val platform = if (platformKey == "rutube") VideoPlatform.RUTUBE else VideoPlatform.YOUTUBE
-
-            currentVideoId.value = videoId
-            currentTitle.value = cleanTitle
-            isPlaying.value = playing
-
-            if (changedVideo) {
-                activeSegments = emptyList()
-                skippedSegmentIds.clear()
-                if (platform == VideoPlatform.YOUTUBE &&
-                    videoId.isNotBlank() &&
-                    settingsStore.settings.value.sponsorBlockEnabled
-                ) {
-                    lifecycleScope.launch {
-                        activeSegments = sponsorBlock.fetchSegments(
-                            videoId = videoId,
-                            categories = settingsStore.sponsorCategories()
-                        )
-                    }
-                }
-            }
-
-            val s = settingsStore.settings.value
-            if (s.uiMode == UiMode.PHONE && s.backgroundPlayEnabled && videoId.isNotBlank()) {
-                BackgroundPlaybackService.update(
-                    context = this@MainActivity,
-                    title = cleanTitle,
-                    subtitle = "${platform.displayName} · Фоновое воспроизведение",
-                    playing = playing
-                )
-            } else if (!playing || s.uiMode == UiMode.TV) {
-                BackgroundPlaybackService.stop(this@MainActivity)
-            }
-        }
-
-        @JavascriptInterface
-        fun onProgress(platformKey: String, videoId: String, currentSec: Double) {
-            if (platformKey != "youtube") return
-            if (!settingsStore.settings.value.sponsorBlockEnabled || videoId != currentVideoId.value) return
-            val match = activeSegments.firstOrNull { seg ->
-                seg.uuid !in skippedSegmentIds && currentSec >= seg.startSec && currentSec < seg.endSec - 0.5
-            } ?: return
-            skippedSegmentIds += match.uuid
-            runOnUiThread {
-                evalJs("window.__forkTubeSeekTo && window.__forkTubeSeekTo(${match.endSec});")
-            }
-        }
-    }
-
-    companion object {
-        private const val YT_TV_USER_AGENT =
-            "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.5) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/3.0 Chrome/69.0.3497.106 TV Safari/537.36"
-        private const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 }

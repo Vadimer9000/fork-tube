@@ -44,6 +44,9 @@ object AccountHelper {
         }
     }
 
+    fun buildYouTubeAuthHeader(origin: String = "https://www.youtube.com"): String? =
+        WebViewCookieJar.computeSapiSidHash(origin)
+
     fun flush() {
         runCatching { CookieManager.getInstance().flush() }
     }
