@@ -11,6 +11,8 @@ coil = "2.7.0"
 okhttp = "4.12.0"
 zxing = "3.5.3"
 coroutines = "1.9.0"
+newpipeExtractor = "v0.27.1"
+desugarJdkLibs = "2.1.5"
 junit = "4.13.2"
 orgJson = "20240303"
 
@@ -38,6 +40,8 @@ androidx-compose-material-icons-extended = { group = "androidx.compose.material"
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+newpipe-extractor = { group = "com.github.TeamNewPipe", name = "NewPipeExtractor", version.ref = "newpipeExtractor" }
+desugar-jdk-libs-nio = { group = "com.android.tools", name = "desugar_jdk_libs_nio", version.ref = "desugarJdkLibs" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 

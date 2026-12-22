@@ -107,12 +107,20 @@ data class ForkTubeSettings(
     val adBlockEnabled: Boolean = true,
     val sponsorBlockEnabled: Boolean = true,
     val backgroundPlayEnabled: Boolean = true,
+    val skipSponsor: Boolean = true,
     val skipIntro: Boolean = false,
     val skipOutro: Boolean = false,
     val skipSelfPromo: Boolean = true,
     val skipInteraction: Boolean = false,
     val playbackSpeed: Float = 1.0f,
-    val tvSpatialNav: Boolean = true
+    val tvSpatialNav: Boolean = true,
+    val autoplayNext: Boolean = true,
+    val hideShorts: Boolean = false,
+    val preferredQualityHeight: Int = 0,
+    val subtitleSizeSp: Float = 16f,
+    val subtitleBgOpacity: Float = 0.65f,
+    val autoBrightnessEnabled: Boolean = false,
+    val videoBrightness: Float = 1.0f
 )
 
 class SettingsStore(context: Context) {
@@ -126,12 +134,20 @@ class SettingsStore(context: Context) {
         adBlockEnabled = prefs.getBoolean(KEY_AD_BLOCK, true),
         sponsorBlockEnabled = prefs.getBoolean(KEY_SPONSOR_BLOCK, true),
         backgroundPlayEnabled = prefs.getBoolean(KEY_BG_PLAY, true),
+        skipSponsor = prefs.getBoolean(KEY_SKIP_SPONSOR, true),
         skipIntro = prefs.getBoolean(KEY_SKIP_INTRO, false),
         skipOutro = prefs.getBoolean(KEY_SKIP_OUTRO, false),
         skipSelfPromo = prefs.getBoolean(KEY_SKIP_SELF_PROMO, true),
         skipInteraction = prefs.getBoolean(KEY_SKIP_INTERACTION, false),
         playbackSpeed = prefs.getFloat(KEY_SPEED, 1.0f).coerceIn(0.5f, 2.5f),
-        tvSpatialNav = prefs.getBoolean(KEY_TV_SPATIAL_NAV, true)
+        tvSpatialNav = prefs.getBoolean(KEY_TV_SPATIAL_NAV, true),
+        autoplayNext = prefs.getBoolean(KEY_AUTOPLAY_NEXT, true),
+        hideShorts = prefs.getBoolean(KEY_HIDE_SHORTS, false),
+        preferredQualityHeight = prefs.getInt(KEY_PREFERRED_QUALITY, 0),
+        subtitleSizeSp = prefs.getFloat(KEY_SUBTITLE_SIZE, 16f).coerceIn(12f, 28f),
+        subtitleBgOpacity = prefs.getFloat(KEY_SUBTITLE_BG, 0.65f).coerceIn(0f, 1f),
+        autoBrightnessEnabled = prefs.getBoolean(KEY_AUTO_BRIGHTNESS, false),
+        videoBrightness = prefs.getFloat(KEY_VIDEO_BRIGHTNESS, 1.0f).coerceIn(0.15f, 1.4f)
     )
 
     fun update(transform: (ForkTubeSettings) -> ForkTubeSettings) {
@@ -143,18 +159,26 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_AD_BLOCK, next.adBlockEnabled)
             .putBoolean(KEY_SPONSOR_BLOCK, next.sponsorBlockEnabled)
             .putBoolean(KEY_BG_PLAY, next.backgroundPlayEnabled)
+            .putBoolean(KEY_SKIP_SPONSOR, next.skipSponsor)
             .putBoolean(KEY_SKIP_INTRO, next.skipIntro)
             .putBoolean(KEY_SKIP_OUTRO, next.skipOutro)
             .putBoolean(KEY_SKIP_SELF_PROMO, next.skipSelfPromo)
             .putBoolean(KEY_SKIP_INTERACTION, next.skipInteraction)
             .putFloat(KEY_SPEED, next.playbackSpeed)
             .putBoolean(KEY_TV_SPATIAL_NAV, next.tvSpatialNav)
+            .putBoolean(KEY_AUTOPLAY_NEXT, next.autoplayNext)
+            .putBoolean(KEY_HIDE_SHORTS, next.hideShorts)
+            .putInt(KEY_PREFERRED_QUALITY, next.preferredQualityHeight)
+            .putFloat(KEY_SUBTITLE_SIZE, next.subtitleSizeSp)
+            .putFloat(KEY_SUBTITLE_BG, next.subtitleBgOpacity)
+            .putBoolean(KEY_AUTO_BRIGHTNESS, next.autoBrightnessEnabled)
+            .putFloat(KEY_VIDEO_BRIGHTNESS, next.videoBrightness)
             .apply()
     }
 
     fun sponsorCategories(): List<String> = buildList {
         val s = _settings.value
-        add("sponsor")
+        if (s.skipSponsor) add("sponsor")
         if (s.skipSelfPromo) add("selfpromo")
         if (s.skipIntro) add("intro")
         if (s.skipOutro) add("outro")
@@ -168,11 +192,19 @@ class SettingsStore(context: Context) {
         const val KEY_AD_BLOCK = "ad_block_enabled"
         const val KEY_SPONSOR_BLOCK = "sponsor_block_enabled"
         const val KEY_BG_PLAY = "background_play_enabled"
+        const val KEY_SKIP_SPONSOR = "skip_sponsor"
         const val KEY_SKIP_INTRO = "skip_intro"
         const val KEY_SKIP_OUTRO = "skip_outro"
         const val KEY_SKIP_SELF_PROMO = "skip_self_promo"
         const val KEY_SKIP_INTERACTION = "skip_interaction"
         const val KEY_SPEED = "playback_speed"
         const val KEY_TV_SPATIAL_NAV = "tv_spatial_nav"
+        const val KEY_AUTOPLAY_NEXT = "autoplay_next"
+        const val KEY_HIDE_SHORTS = "hide_shorts"
+        const val KEY_PREFERRED_QUALITY = "preferred_quality"
+        const val KEY_SUBTITLE_SIZE = "subtitle_size_sp"
+        const val KEY_SUBTITLE_BG = "subtitle_bg_opacity"
+        const val KEY_AUTO_BRIGHTNESS = "auto_brightness_enabled"
+        const val KEY_VIDEO_BRIGHTNESS = "video_brightness"
     }
 }

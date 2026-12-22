@@ -1,9 +1,10 @@
 package ru.forktube.app
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -38,6 +40,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -50,10 +53,8 @@ data class QrPairRequest(
 
 /**
  * Ephemeral LAN QR pairing between Phone ForkTube and Android TV ForkTube.
- * - TV starts a one-time ServerSocket protected by a 128-bit random token.
- * - Phone scans the QR (`forktube://pair?...`) and sends active session cookies/token
- *   over local Wi-Fi using a raw Socket HTTP POST (keeping global usesCleartextTraffic=false).
- * - Zero secrets are logged or persisted outside CookieManager / private prefs.
+ * - Clear statuses: "Ожидание…", "Подключено", "Сессия передана", "Время истекло — обновить QR".
+ * - One-time 128-bit random token checked in constant time; zero secrets logged.
  */
 object TvQrPairing {
     fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? = runCatching {
@@ -99,7 +100,6 @@ object TvQrPairing {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    /** Sends active platform session cookies (+ RuTube token) from Phone to TV over local Wi-Fi. */
     suspend fun pushSessionToTv(request: QrPairRequest): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val cookies = WebViewCookieJar.exportPlatformCookies(request.platform)
@@ -152,65 +152,89 @@ fun TvQrLoginDialog(
 ) {
     val context = LocalContext.current
     val accent = LocalPlatformAccent.current
-    var statusText by remember { mutableStateOf("Ожидание сканирования с телефона...") }
+    var attemptSeed by remember { mutableIntStateOf(0) }
+    var statusText by remember { mutableStateOf("Ожидание…") }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var isExpired by remember { mutableStateOf(false) }
     var displayHint by remember { mutableStateOf("") }
 
-    DisposableEffect(platform) {
+    DisposableEffect(platform, attemptSeed) {
+        statusText = "Ожидание…"
+        localError = null
+        isExpired = false
+        qrBitmap = null
+
         var closed = false
         var serverSocket: ServerSocket? = null
+        val mainHandler = Handler(Looper.getMainLooper())
         val thread = Thread {
             try {
                 val ip = TvQrPairing.findLocalIpv4()
                 if (ip == null) {
-                    localError = "Не найдена локальная Wi-Fi сеть. Используйте обычный вход."
+                    mainHandler.post {
+                        localError = "Нет подключения к локальной Wi-Fi сети. Проверьте сеть или используйте обычный вход."
+                    }
                     return@Thread
                 }
                 val token = TvQrPairing.generateOneTimeToken()
                 val ss = ServerSocket(0)
-                ss.soTimeout = 300_000 // 5 min safety timeout
+                ss.soTimeout = 180_000 // 3 min pairing window
                 serverSocket = ss
                 val port = ss.localPort
                 val pairUri = "forktube://pair?host=$ip&port=$port&token=$token&platform=${platform.storageValue}"
-                displayHint = "$ip:$port"
-                qrBitmap = TvQrPairing.generateQrBitmap(pairUri, 520)
+                val bmp = TvQrPairing.generateQrBitmap(pairUri, 520)
+                mainHandler.post {
+                    displayHint = "$ip:$port"
+                    qrBitmap = bmp
+                }
 
                 while (!closed && !ss.isClosed) {
                     val client = try {
                         ss.accept()
+                    } catch (_: SocketTimeoutException) {
+                        if (!closed) {
+                            mainHandler.post {
+                                isExpired = true
+                                statusText = "Время истекло — обновить QR"
+                            }
+                        }
+                        break
                     } catch (_: Exception) {
                         break
                     }
+
+                    mainHandler.post { statusText = "Подключено" }
+
                     client.use { sock ->
-                        sock.soTimeout = 5000
+                        sock.soTimeout = 6000
                         val input = sock.getInputStream()
                         val out = sock.getOutputStream()
-                        val rawHead = StringBuilder()
                         var contentLength = 0
                         val reader = BufferedReader(InputStreamReader(input, Charsets.UTF_8))
                         val requestLine = reader.readLine().orEmpty()
                         while (true) {
                             val line = reader.readLine() ?: break
                             if (line.isEmpty()) break
-                            rawHead.append(line).append('\n')
                             if (line.startsWith("Content-Length:", ignoreCase = true)) {
                                 contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
                             }
                         }
 
                         if (!requestLine.startsWith("POST /pair")) {
-                            val html = "<html><body style='background:#0D0E10;color:#F0F1F3;font-family:sans-serif;text-align:center;padding:40px'><h2>ForkTube TV</h2><p>Отсканируйте QR-код на телефоне с установленным ForkTube (раздел «Настройки»).</p></body></html>"
+                            val html = "<html><body style='background:#0D0E10;color:#F0F1F3;font-family:sans-serif;text-align:center;padding:40px'><h2>ForkTube TV</h2><p>Отсканируйте QR-код на телефоне с установленным ForkTube.</p></body></html>"
                             val body = html.toByteArray(Charsets.UTF_8)
                             out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
                             out.write(body)
                             out.flush()
+                            mainHandler.post { statusText = "Ожидание…" }
                             return@use
                         }
 
                         if (contentLength <= 0 || contentLength > 65_536) {
                             out.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".toByteArray())
                             out.flush()
+                            mainHandler.post { statusText = "Ожидание…" }
                             return@use
                         }
 
@@ -230,6 +254,7 @@ fun TvQrLoginDialog(
                         if (!okToken || json == null) {
                             out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray())
                             out.flush()
+                            mainHandler.post { localError = "Неверный одноразовый токен — обновите QR" }
                             return@use
                         }
 
@@ -256,15 +281,17 @@ fun TvQrLoginDialog(
                         out.flush()
 
                         closed = true
-                        statusText = "Вход выполнен!"
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            onPaired()
+                        mainHandler.post {
+                            statusText = "Сессия передана"
+                            mainHandler.postDelayed({ onPaired() }, 450L)
                         }
                     }
                 }
             } catch (e: Exception) {
                 if (!closed) {
-                    localError = "Не удалось запустить QR-сервер: ${e.localizedMessage ?: "ошибка"}"
+                    mainHandler.post {
+                        localError = "Ошибка сети QR-сервера: ${e.localizedMessage ?: "неизвестно"}"
+                    }
                 }
             } finally {
                 runCatching { serverSocket?.close() }
@@ -282,7 +309,7 @@ fun TvQrLoginDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.82f)),
+            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.84f)),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -315,31 +342,46 @@ fun TvQrLoginDialog(
                     }
                 }
 
-                if (localError != null) {
-                    Text(localError!!, color = accent, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                } else if (qrBitmap != null) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = androidx.compose.ui.graphics.Color.White
-                    ) {
-                        Image(
-                            bitmap = qrBitmap!!.asImageBitmap(),
-                            contentDescription = "QR-код для входа",
-                            modifier = Modifier.size(220.dp).padding(10.dp)
-                        )
+                when {
+                    localError != null -> {
+                        Text(localError!!, color = accent, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     }
-                    Text(
-                        text = "1. Войдите в ${platform.displayName} на телефоне в ForkTube\n2. Наведите камеру телефона на этот QR-код\n3. Подтвердите передачу входа по Wi-Fi ($displayHint)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ForkTubeColors.TextSecondary,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(statusText, style = MaterialTheme.typography.labelMedium, color = accent)
-                } else {
-                    CircularProgressIndicator(color = accent, modifier = Modifier.size(32.dp))
+                    qrBitmap != null -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = androidx.compose.ui.graphics.Color.White
+                        ) {
+                            Image(
+                                bitmap = qrBitmap!!.asImageBitmap(),
+                                contentDescription = "QR-код для входа",
+                                modifier = Modifier.size(220.dp).padding(10.dp)
+                            )
+                        }
+                        Text(
+                            text = "1. Войдите в ${platform.displayName} на телефоне в ForkTube\n2. Наведите камеру телефона на этот QR-код\n3. Подтвердите передачу входа по Wi-Fi ($displayHint)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ForkTubeColors.TextSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(statusText, style = MaterialTheme.typography.labelLarge, color = accent)
+                    }
+                    else -> {
+                        CircularProgressIndicator(color = accent, modifier = Modifier.size(32.dp))
+                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isExpired || localError != null) {
+                        Button(
+                            onClick = { attemptSeed++ },
+                            shape = RoundedCornerShape(9.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = androidx.compose.ui.graphics.Color.White)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Обновить QR")
+                        }
+                    }
                     OutlinedButton(
                         onClick = onOpenWebLogin,
                         shape = RoundedCornerShape(9.dp),

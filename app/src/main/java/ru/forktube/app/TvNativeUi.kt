@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,9 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.OpenInBrowser
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Subscriptions
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -52,12 +58,14 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import ru.forktube.core.AccountProfile
 import ru.forktube.core.ApiResult
-import ru.forktube.core.ChannelDetails
 import ru.forktube.core.ChannelRef
+import ru.forktube.core.FeedCategory
 import ru.forktube.core.ForkTubeColors
 import ru.forktube.core.ForkTubeSettings
 import ru.forktube.core.LocalPlatformAccent
+import ru.forktube.core.SponsorSegment
 import ru.forktube.core.StreamQuality
+import ru.forktube.core.SubtitleTrack
 import ru.forktube.core.UiMode
 import ru.forktube.core.VideoDetails
 import ru.forktube.core.VideoItem
@@ -106,7 +114,6 @@ fun TvNavigationRail(
 
         Spacer(Modifier.weight(1f))
 
-        // Quick platform switch
         val other = if (platform == VideoPlatform.YOUTUBE) VideoPlatform.RUTUBE else VideoPlatform.YOUTUBE
         TvRailButton(
             label = "Открыть ${other.displayName}",
@@ -114,7 +121,6 @@ fun TvNavigationRail(
             onClick = { onSwitchPlatform(other) }
         )
 
-        // Compact profile indicator
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -167,8 +173,8 @@ private fun TvRailItem(
         shape = RoundedCornerShape(10.dp),
         color = bg,
         border = when {
-            focused -> BorderStroke(2.dp, Color.White)
-            selected -> BorderStroke(1.dp, accent.copy(alpha = 0.6f))
+            focused -> BorderStroke(2.5.dp, Color.White)
+            selected -> BorderStroke(1.dp, accent.copy(alpha = 0.7f))
             else -> null
         },
         modifier = Modifier
@@ -204,7 +210,7 @@ private fun TvRailButton(label: String, accent: Color, onClick: () -> Unit) {
         onClick = onClick,
         shape = RoundedCornerShape(9.dp),
         color = if (focused) ForkTubeColors.SurfaceFocused else ForkTubeColors.SurfaceElevated,
-        border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) Color.White else accent),
+        border = BorderStroke(if (focused) 2.5.dp else 1.dp, if (focused) Color.White else accent),
         modifier = Modifier
             .fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
@@ -224,14 +230,20 @@ fun TvVideoGrid(
     title: String,
     state: ApiResult<List<VideoItem>>?,
     isLoading: Boolean,
+    resumePositions: Map<String, Long> = emptyMap(),
+    categories: List<FeedCategory> = emptyList(),
+    selectedCategoryId: String = "",
+    onSelectCategory: ((FeedCategory) -> Unit)? = null,
     emptyTitle: String,
     emptySubtitle: String,
     onRetry: () -> Unit,
     onVideoClick: (VideoItem) -> Unit
 ) {
+    val gridState = rememberLazyGridState()
+    val accent = LocalPlatformAccent.current
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 22.dp, vertical = 18.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -244,12 +256,29 @@ fun TvVideoGrid(
             TvFocusableButton(label = "Обновить", icon = Icons.Rounded.Refresh, onClick = onRetry)
         }
 
+        if (categories.isNotEmpty() && onSelectCategory != null) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(categories, key = { "tvcat:${it.id}" }) { cat ->
+                    val sel = cat.id == selectedCategoryId
+                    TvFocusableButton(
+                        label = cat.label,
+                        accent = if (sel) accent else null,
+                        onClick = { onSelectCategory(cat) }
+                    )
+                }
+            }
+        }
+
         when {
             isLoading -> LoadingState()
             state is ApiResult.Error -> ErrorState(state.message, onRetry)
             state is ApiResult.Success && state.data.isEmpty() -> EmptyState(emptyTitle, emptySubtitle)
             state is ApiResult.Success -> {
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(minSize = 230.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -257,7 +286,11 @@ fun TvVideoGrid(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(state.data, key = { "${it.platform.storageValue}:${it.id}" }) { item ->
-                        TvVideoCard(item = item, onClick = { onVideoClick(item) })
+                        TvVideoCard(
+                            item = item,
+                            resumePositionMs = resumePositions[item.id] ?: item.resumePositionMs,
+                            onClick = { onVideoClick(item) }
+                        )
                     }
                 }
             }
@@ -273,6 +306,7 @@ fun TvSearchScreen(
     history: List<String>,
     results: ApiResult<List<VideoItem>>?,
     isLoading: Boolean,
+    resumePositions: Map<String, Long>,
     onQueryChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onVideoClick: (VideoItem) -> Unit
@@ -346,7 +380,11 @@ fun TvSearchScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(results.data, key = { "tvs:${it.platform.storageValue}:${it.id}" }) { item ->
-                        TvVideoCard(item = item, onClick = { onVideoClick(item) })
+                        TvVideoCard(
+                            item = item,
+                            resumePositionMs = resumePositions[item.id] ?: 0L,
+                            onClick = { onVideoClick(item) }
+                        )
                     }
                 }
             }
@@ -359,6 +397,7 @@ fun TvLibraryScreen(
     history: List<VideoItem>,
     watchLater: List<VideoItem>,
     channels: List<ChannelRef>,
+    resumePositions: Map<String, Long>,
     onVideoClick: (VideoItem) -> Unit,
     onChannelClick: (ChannelRef) -> Unit,
     onClearHistory: () -> Unit
@@ -390,7 +429,7 @@ fun TvLibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     items(history, key = { "tvh:${it.platform.storageValue}:${it.id}" }) { item ->
-                        TvVideoCard(item = item, onClick = { onVideoClick(item) })
+                        TvVideoCard(item = item, resumePositionMs = resumePositions[item.id] ?: item.resumePositionMs) { onVideoClick(item) }
                     }
                 }
             }
@@ -402,7 +441,7 @@ fun TvLibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     items(watchLater, key = { "tvw:${it.platform.storageValue}:${it.id}" }) { item ->
-                        TvVideoCard(item = item, onClick = { onVideoClick(item) })
+                        TvVideoCard(item = item, resumePositionMs = resumePositions[item.id] ?: 0L) { onVideoClick(item) }
                     }
                 }
             }
@@ -418,6 +457,7 @@ fun TvLibraryScreen(
                     }
                 }
             }
+            LibrarySection.PLAYLISTS -> EmptyState("Плейлисты", "Используйте «Смотреть позже» на ТВ")
         }
     }
 }
@@ -429,7 +469,7 @@ private fun TvChannelTile(ch: ChannelRef, onClick: () -> Unit) {
         onClick = onClick,
         shape = RoundedCornerShape(10.dp),
         color = if (focused) ForkTubeColors.SurfaceFocused else ForkTubeColors.Surface,
-        border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) Color.White else ForkTubeColors.BorderSubtle),
+        border = BorderStroke(if (focused) 2.5.dp else 1.dp, if (focused) Color.White else ForkTubeColors.BorderSubtle),
         modifier = Modifier.onFocusChanged { focused = it.isFocused }.focusable()
     ) {
         Row(
@@ -458,6 +498,7 @@ fun TvSettingsScreen(
     onToggle: ((ForkTubeSettings) -> ForkTubeSettings) -> Unit,
     onSwitchPlatform: (VideoPlatform) -> Unit,
     onSwitchUiMode: (UiMode) -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onSignIn: () -> Unit,
     onOpenQrLogin: () -> Unit,
     onSignOut: () -> Unit,
@@ -469,7 +510,7 @@ fun TvSettingsScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 26.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Настройки", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, color = ForkTubeColors.TextPrimary)
 
@@ -530,6 +571,12 @@ fun TvSettingsScreen(
         }
 
         Text("Фильтры и плеер", style = MaterialTheme.typography.labelMedium, color = ForkTubeColors.TextSecondary)
+        TvSwitchRow("Автовоспроизведение следующего", settings.autoplayNext, accent) {
+            onToggle { s -> s.copy(autoplayNext = !s.autoplayNext) }
+        }
+        TvSwitchRow("Скрывать Shorts", settings.hideShorts, accent) {
+            onToggle { s -> s.copy(hideShorts = !s.hideShorts) }
+        }
         if (settings.platform == VideoPlatform.YOUTUBE) {
             TvSwitchRow("SponsorBlock", settings.sponsorBlockEnabled, accent) {
                 onToggle { s -> s.copy(sponsorBlockEnabled = !s.sponsorBlockEnabled) }
@@ -541,59 +588,75 @@ fun TvSettingsScreen(
             }
         }
 
-        Text("Версия интерфейса", style = MaterialTheme.typography.labelMedium, color = ForkTubeColors.TextSecondary)
+        Text("Диагностика и интерфейс", style = MaterialTheme.typography.labelMedium, color = ForkTubeColors.TextSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TvFocusableButton(
-                label = "Переключить на Телефон",
-                icon = Icons.Rounded.Smartphone,
-                onClick = { onSwitchUiMode(UiMode.PHONE) }
-            )
-            TvFocusableButton(label = "Выход из приложения", onClick = onExit)
+            TvFocusableButton("Диагностика воспроизведения", Icons.Rounded.BugReport, onClick = onOpenDiagnostics)
+            TvFocusableButton("Переключить на Телефон", Icons.Rounded.Smartphone) { onSwitchUiMode(UiMode.PHONE) }
+            TvFocusableButton("Выход", onClick = onExit)
         }
     }
 }
 
 @Composable
 fun TvVideoPlayerScreen(
+    settings: ForkTubeSettings,
     details: VideoDetails?,
     isLoadingDetails: Boolean,
     detailsError: String?,
     isPlaying: Boolean,
     isBuffering: Boolean,
+    isRetryingSource: Boolean,
+    loadingStatusText: String,
     positionMs: Long,
+    bufferedPositionMs: Long,
     durationMs: Long,
+    isLiveStream: Boolean,
     playerError: String?,
+    loginRequired: Boolean,
     selectedQuality: StreamQuality?,
-    playbackSpeed: Float,
+    activeSubtitle: SubtitleTrack?,
+    sponsorSegments: List<SponsorSegment>,
+    skippedToastLabel: String?,
     isSubscribed: Boolean,
     inWatchLater: Boolean,
     overlayWakeToken: Int,
     onClose: () -> Unit,
     onRetry: () -> Unit,
+    onSwitchSource: () -> Unit,
     onSelectQuality: (StreamQuality) -> Unit,
+    onSelectSubtitle: (SubtitleTrack?) -> Unit,
     onSetSpeed: (Float) -> Unit,
     onToggleSubscribe: (ChannelRef) -> Unit,
     onToggleWatchLater: (VideoItem) -> Unit,
     onOpenRelated: (VideoItem) -> Unit,
+    onUndoSponsorSkip: () -> Unit,
+    onOpenSignIn: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onOpenFallbackWeb: (String, String) -> Unit
 ) {
     val accent = LocalPlatformAccent.current
     var controlsVisible by remember { mutableStateOf(true) }
     val playBtnFocus = remember { FocusRequester() }
+    val retryBtnFocus = remember { FocusRequester() }
+
+    val effectiveError = playerError ?: detailsError
+    val showLoading = (isLoadingDetails || isBuffering || isRetryingSource) && effectiveError == null
+    val hasActiveError = effectiveError != null && !showLoading
 
     LaunchedEffect(overlayWakeToken) {
         controlsVisible = true
     }
 
-    LaunchedEffect(controlsVisible, isPlaying, overlayWakeToken) {
-        if (controlsVisible && isPlaying) {
+    LaunchedEffect(controlsVisible, isPlaying, overlayWakeToken, hasActiveError) {
+        if (controlsVisible && isPlaying && !hasActiveError) {
             delay(5000L)
             controlsVisible = false
         }
     }
 
-    LaunchedEffect(controlsVisible) {
-        if (controlsVisible) runCatching { playBtnFocus.requestFocus() }
+    LaunchedEffect(controlsVisible, hasActiveError) {
+        if (hasActiveError) runCatching { retryBtnFocus.requestFocus() }
+        else if (controlsVisible) runCatching { playBtnFocus.requestFocus() }
     }
 
     Box(
@@ -602,19 +665,69 @@ fun TvVideoPlayerScreen(
             .background(Color.Black)
             .clickable { controlsVisible = !controlsVisible }
     ) {
-        ExoPlayerSurface(modifier = Modifier.fillMaxSize())
+        ExoPlayerSurface(
+            modifier = Modifier.fillMaxSize(),
+            subtitleSizeSp = (settings.subtitleSizeSp + 4f).coerceAtMost(28f),
+            subtitleBgOpacity = settings.subtitleBgOpacity
+        )
 
-        if (isBuffering || isLoadingDetails) {
-            CircularProgressIndicator(
-                color = accent,
-                strokeWidth = 3.dp,
-                modifier = Modifier.align(Alignment.Center).size(42.dp)
-            )
+        if (showLoading) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(color = accent, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                    if (isLoadingDetails || isRetryingSource) {
+                        Text(loadingStatusText.ifBlank { "Загрузка видео…" }, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                    }
+                }
+            }
         }
 
-        if (detailsError != null && details == null) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.85f))) {
-                ErrorState(detailsError, onRetry)
+        // SponsorBlock skipped toast
+        if (!skippedToastLabel.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color.Black.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, accent),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(skippedToastLabel, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                    TvFocusableButton("Отменить", accent = accent, onClick = onUndoSponsorSkip)
+                }
+            }
+        }
+
+        // Error overlay inside video screen
+        if (hasActiveError) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.90f)).padding(32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Icon(Icons.Rounded.ErrorOutline, null, tint = accent, modifier = Modifier.size(42.dp))
+                    Text(effectiveError.orEmpty(), style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvFocusableButton("Повторить", Icons.Rounded.Refresh, accent = accent, modifier = Modifier.focusRequester(retryBtnFocus), onClick = onRetry)
+                        TvFocusableButton("Сменить источник", Icons.Rounded.SwapHoriz, onClick = onSwitchSource)
+                        if (details != null && details.fallbackWebUrl.isNotBlank()) {
+                            TvFocusableButton("Веб-плеер", Icons.Rounded.OpenInBrowser) {
+                                onOpenFallbackWeb(details.item.title, details.fallbackWebUrl)
+                            }
+                        }
+                        TvFocusableButton("Лог", Icons.Rounded.BugReport, onClick = onOpenDiagnostics)
+                        if (loginRequired) {
+                            TvFocusableButton("Войти", onClick = onOpenSignIn)
+                        }
+                        TvFocusableButton("Назад", Icons.Rounded.ArrowBack, onClick = onClose)
+                    }
+                }
             }
             return@Box
         }
@@ -624,7 +737,14 @@ fun TvVideoPlayerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.54f))
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.72f),
+                            0.4f to Color.Black.copy(alpha = 0.25f),
+                            0.7f to Color.Black.copy(alpha = 0.35f),
+                            1f to Color.Black.copy(alpha = 0.85f)
+                        )
+                    )
                     .padding(horizontal = 28.dp, vertical = 22.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
@@ -646,12 +766,13 @@ fun TvVideoPlayerScreen(
                         )
                         if (info != null) {
                             Text(
-                                listOf(info.item.channelName, info.item.viewsText).filter { it.isNotBlank() }.joinToString(" · "),
+                                listOf(info.item.channelName, info.item.viewsText, info.item.publishedText).filter { it.isNotBlank() }.joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ForkTubeColors.TextSecondary
                             )
                         }
                     }
+                    TvFocusableButton("Лог", Icons.Rounded.BugReport, onClick = onOpenDiagnostics)
                     if (info != null && info.fallbackWebUrl.isNotBlank()) {
                         TvFocusableButton("Веб-плеер", Icons.Rounded.OpenInBrowser) {
                             onOpenFallbackWeb(info.item.title, info.fallbackWebUrl)
@@ -659,37 +780,27 @@ fun TvVideoPlayerScreen(
                     }
                 }
 
-                // Error notice if stream restricted
-                if (playerError != null || (info != null && !info.hasPlayableStream)) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = ForkTubeColors.Surface.copy(alpha = 0.92f),
-                        border = BorderStroke(1.dp, accent)
-                    ) {
-                        Text(
-                            playerError ?: "Прямой поток защищён — нажмите «Веб-плеер» сверху.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ForkTubeColors.TextPrimary,
-                            modifier = Modifier.padding(14.dp)
-                        )
-                    }
-                }
-
-                // Bottom controls + progress + related
+                // Bottom controls + progress + related shelf
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (durationMs > 0L) {
+                    if (durationMs > 0L && !isLiveStream) {
                         Column {
-                            LinearProgressIndicator(
-                                progress = { (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) },
-                                color = accent,
-                                trackColor = Color.White.copy(alpha = 0.25f),
-                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                            YouTubeStyleScrubber(
+                                positionMs = positionMs,
+                                bufferedPositionMs = bufferedPositionMs,
+                                durationMs = durationMs,
+                                accent = accent,
+                                sponsorSegments = sponsorSegments,
+                                onSeek = { PlayerHub.seekTo(it) }
                             )
-                            Spacer(Modifier.height(4.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(formatTimeMs(positionMs), style = MaterialTheme.typography.labelSmall, color = Color.White)
                                 Text(formatTimeMs(durationMs), style = MaterialTheme.typography.labelSmall, color = Color.White)
                             }
+                        }
+                    } else if (isLiveStream) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.size(8.dp).background(accent, CircleShape))
+                            Text("ЭФИР", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color.White)
                         }
                     }
 
@@ -719,20 +830,27 @@ fun TvVideoPlayerScreen(
                                 label = if (inWatchLater) "В списке" else "Позже",
                                 icon = if (inWatchLater) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder
                             ) { onToggleWatchLater(info.item) }
+                            if (info.subtitles.isNotEmpty()) {
+                                val nextSub = if (activeSubtitle == null) info.subtitles.first() else null
+                                TvFocusableButton(
+                                    label = if (activeSubtitle != null) "CC: ${activeSubtitle.languageCode}" else "CC: Выкл",
+                                    icon = Icons.Rounded.ClosedCaption,
+                                    accent = if (activeSubtitle != null) accent else null
+                                ) { onSelectSubtitle(nextSub) }
+                            }
                         }
 
                         Spacer(Modifier.weight(1f))
 
-                        // Cycle quality / speed neatly
                         if (info != null && info.qualities.size > 1) {
                             val curIdx = info.qualities.indexOfFirst { it.url == selectedQuality?.url }.coerceAtLeast(0)
                             val nextQ = info.qualities[(curIdx + 1) % info.qualities.size]
-                            TvFocusableButton(selectedQuality?.label ?: "Качество") { onSelectQuality(nextQ) }
+                            TvFocusableButton(selectedQuality?.shortLabel ?: "Авто") { onSelectQuality(nextQ) }
                         }
                         val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
-                        val spdIdx = speeds.indexOfFirst { kotlin.math.abs(it - playbackSpeed) < 0.05f }.coerceAtLeast(0)
+                        val spdIdx = speeds.indexOfFirst { kotlin.math.abs(it - settings.playbackSpeed) < 0.05f }.coerceAtLeast(0)
                         val nextSpd = speeds[(spdIdx + 1) % speeds.size]
-                        TvFocusableButton("${if (playbackSpeed == 1.0f) "1" else playbackSpeed}×") { onSetSpeed(nextSpd) }
+                        TvFocusableButton("${if (settings.playbackSpeed == 1.0f) "1" else settings.playbackSpeed}×") { onSetSpeed(nextSpd) }
                     }
 
                     if (info != null && info.related.isNotEmpty()) {
@@ -772,7 +890,7 @@ private fun TvFocusableButton(
         shape = RoundedCornerShape(9.dp),
         color = bg,
         border = BorderStroke(
-            if (focused) 2.dp else 1.dp,
+            if (focused) 2.5.dp else 1.dp,
             if (focused) Color.White else (accent ?: ForkTubeColors.Border)
         ),
         modifier = modifier
@@ -799,7 +917,7 @@ private fun TvSwitchRow(label: String, checked: Boolean, accent: Color, onToggle
         onClick = onToggle,
         shape = RoundedCornerShape(10.dp),
         color = if (focused) ForkTubeColors.SurfaceFocused else ForkTubeColors.Surface,
-        border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) Color.White else ForkTubeColors.BorderSubtle),
+        border = BorderStroke(if (focused) 2.5.dp else 1.dp, if (focused) Color.White else ForkTubeColors.BorderSubtle),
         modifier = Modifier
             .widthIn(max = 460.dp)
             .fillMaxWidth()

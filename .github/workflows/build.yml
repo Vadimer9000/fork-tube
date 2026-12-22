@@ -62,7 +62,9 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VERSION_CODE=$((100 + ${{ github.run_number }}))
-          VERSION_NAME="0.2.${{ github.run_number }}"
+          PATCH=$((${{ github.run_number }} - 10))
+          if [ "$PATCH" -lt 0 ]; then PATCH=0; fi
+          VERSION_NAME="0.3.${PATCH}"
           echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
           gradle :core:testDebugUnitTest :app:assembleRelease \

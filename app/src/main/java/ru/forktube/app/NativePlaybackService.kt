@@ -13,27 +13,49 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import ru.forktube.core.PlaybackDiagnosticEntry
+import ru.forktube.core.PlaybackDiagnostics
+import ru.forktube.core.PlaybackEventStage
 import ru.forktube.core.StreamQuality
+import ru.forktube.core.SubtitleTrack
 import ru.forktube.core.VideoItem
-import ru.forktube.core.VideoPlatform
-import ru.forktube.core.WebViewCookieJar
+import ru.forktube.core.hasQueryParam
+
+enum class SleepTimerOption(val label: String, val minutes: Int) {
+    OFF("Выкл", 0),
+    MIN_15("15 мин", 15),
+    MIN_30("30 мин", 30),
+    MIN_60("60 мин", 60),
+    END_OF_VIDEO("До конца видео", -1)
+}
 
 /**
  * Shared singleton managing the single native ExoPlayer instance + reactive playback state,
- * backed by [NativePlaybackService] (Media3 MediaSessionService) for true background audio.
- * Automatically falls back across available stream qualities on HTTP 403/404 errors.
+ * backed by [NativePlaybackService] (Media3 MediaSessionService) for background audio.
+ *
+ * Key guarantees:
+ * - Strictly applies each [StreamQuality.headers] / [StreamQuality.audioHeaders] per source
+ *   (no global headers or Cookie/Referer leakage between native and web clients).
+ * - Supports HLS, DASH, MergingMediaSource (adaptive video+audio), Progressive MP4, and subtitles.
+ * - Silently rotates through fallback sources on HTTP 403/410 without flashing transient errors.
+ * - Triggers [onReextractNeeded] once when a URL expires or all cached qualities fail with 403/410,
+ *   resuming playback at the exact same position.
  */
 @OptIn(UnstableApi::class)
 object PlayerHub {
@@ -44,6 +66,12 @@ object PlayerHub {
     private var fallbackQueue: List<StreamQuality> = emptyList()
     private var activeIndex: Int = 0
     private var activeSpeed: Float = 1.0f
+    private var reextractAttemptedForVideoId: String? = null
+    private var lastAttemptStartedMs: Long = 0L
+
+    /** Registered by MainActivity to silently re-extract fresh URLs on 403/410 or expiry. */
+    @Volatile
+    var onReextractNeeded: ((item: VideoItem, resumePositionMs: Long, failedClient: String) -> Unit)? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -51,17 +79,47 @@ object PlayerHub {
     private val _isBuffering = MutableStateFlow(false)
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
 
+    private val _isRetryingSource = MutableStateFlow(false)
+    val isRetryingSource: StateFlow<Boolean> = _isRetryingSource.asStateFlow()
+
+    private val _loadingStatusText = MutableStateFlow("Загрузка видео…")
+    val loadingStatusText: StateFlow<String> = _loadingStatusText.asStateFlow()
+
     private val _positionMs = MutableStateFlow(0L)
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
+
+    private val _bufferedPositionMs = MutableStateFlow(0L)
+    val bufferedPositionMs: StateFlow<Long> = _bufferedPositionMs.asStateFlow()
 
     private val _durationMs = MutableStateFlow(0L)
     val durationMs: StateFlow<Long> = _durationMs.asStateFlow()
 
+    private val _isLiveStream = MutableStateFlow(false)
+    val isLiveStream: StateFlow<Boolean> = _isLiveStream.asStateFlow()
+
+    private val _videoAspectRatio = MutableStateFlow(16f / 9f)
+    val videoAspectRatio: StateFlow<Float> = _videoAspectRatio.asStateFlow()
+
+    private val _isVerticalVideo = MutableStateFlow(false)
+    val isVerticalVideo: StateFlow<Boolean> = _isVerticalVideo.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _errorHttpCode = MutableStateFlow<Int?>(null)
+    val errorHttpCode: StateFlow<Int?> = _errorHttpCode.asStateFlow()
+
+    private val _loginRequired = MutableStateFlow(false)
+    val loginRequired: StateFlow<Boolean> = _loginRequired.asStateFlow()
+
+    private val _hasEnded = MutableStateFlow(false)
+    val hasEnded: StateFlow<Boolean> = _hasEnded.asStateFlow()
+
     private val _currentQuality = MutableStateFlow<StreamQuality?>(null)
     val currentQuality: StateFlow<StreamQuality?> = _currentQuality.asStateFlow()
+
+    private val _activeSubtitle = MutableStateFlow<SubtitleTrack?>(null)
+    val activeSubtitle: StateFlow<SubtitleTrack?> = _activeSubtitle.asStateFlow()
 
     private val _activeVideo = MutableStateFlow<VideoItem?>(null)
     val activeVideo: StateFlow<VideoItem?> = _activeVideo.asStateFlow()
@@ -71,6 +129,12 @@ object PlayerHub {
 
     private val _isLooping = MutableStateFlow(false)
     val isLooping: StateFlow<Boolean> = _isLooping.asStateFlow()
+
+    private val _sleepTimerOption = MutableStateFlow(SleepTimerOption.OFF)
+    val sleepTimerOption: StateFlow<SleepTimerOption> = _sleepTimerOption.asStateFlow()
+
+    private val _sleepDeadlineMs = MutableStateFlow(0L)
+    val sleepDeadlineMs: StateFlow<Long> = _sleepDeadlineMs.asStateFlow()
 
     fun getOrCreatePlayer(context: Context): ExoPlayer {
         appContext = context.applicationContext
@@ -91,33 +155,128 @@ object PlayerHub {
 
                     override fun onPlaybackStateChanged(state: Int) {
                         _isBuffering.value = state == Player.STATE_BUFFERING
-                        if (player.duration > 0) _durationMs.value = player.duration
+                        if (state == Player.STATE_READY) {
+                            _isRetryingSource.value = false
+                            _errorMessage.value = null
+                            _errorHttpCode.value = null
+                            _hasEnded.value = false
+                            val curQ = _currentQuality.value
+                            val curItem = _activeVideo.value
+                            if (curQ != null && curItem != null && lastAttemptStartedMs > 0L) {
+                                PlaybackDiagnostics.record(
+                                    PlaybackDiagnosticEntry(
+                                        timestampMs = System.currentTimeMillis(),
+                                        platform = curItem.platform,
+                                        videoId = curItem.id,
+                                        stage = PlaybackEventStage.PLAYBACK,
+                                        sourceClient = curQ.sourceClient,
+                                        streamType = curQ.kind.label,
+                                        quality = curQ.shortLabel,
+                                        httpCode = 200,
+                                        playabilityStatus = "READY",
+                                        withAuth = curQ.withAuth,
+                                        hasNParam = hasQueryParam(curQ.url, "n"),
+                                        streamHost = curQ.url,
+                                        latencyMs = System.currentTimeMillis() - lastAttemptStartedMs,
+                                        ok = true,
+                                        note = "playback started"
+                                    )
+                                )
+                                lastAttemptStartedMs = 0L
+                            }
+                        }
+                        if (state == Player.STATE_ENDED) {
+                            _hasEnded.value = true
+                            if (_sleepTimerOption.value == SleepTimerOption.END_OF_VIDEO) {
+                                cancelSleepTimer()
+                                player.pause()
+                            }
+                        }
+                        if (player.duration > 0L && player.duration != C.TIME_UNSET) {
+                            _durationMs.value = player.duration
+                        }
+                    }
+
+                    override fun onVideoSizeChanged(videoSize: VideoSize) {
+                        if (videoSize.width > 0 && videoSize.height > 0) {
+                            val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                            if (ratio.isFinite() && ratio > 0.1f) {
+                                _videoAspectRatio.value = ratio
+                                _isVerticalVideo.value = ratio < 0.92f
+                            }
+                        }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        val isBadHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
-                        val nextIdx = activeIndex + 1
+                        val httpCause = generateSequence<Throwable>(error.cause) { it.cause }
+                            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                            .firstOrNull()
+                        val httpCode = httpCause?.responseCode
+                        val isBadHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                            httpCode == 403 || httpCode == 410 || httpCode == 404
+
+                        val curItem = _activeVideo.value
+                        val curQ = _currentQuality.value
+                        if (curItem != null) {
+                            PlaybackDiagnostics.record(
+                                PlaybackDiagnosticEntry(
+                                    timestampMs = System.currentTimeMillis(),
+                                    platform = curItem.platform,
+                                    videoId = curItem.id,
+                                    stage = PlaybackEventStage.PLAYBACK,
+                                    sourceClient = curQ?.sourceClient.orEmpty(),
+                                    streamType = curQ?.kind?.label ?: "-",
+                                    quality = curQ?.shortLabel ?: "-",
+                                    httpCode = httpCode,
+                                    playabilityStatus = error.errorCodeName,
+                                    withAuth = curQ?.withAuth == true,
+                                    hasNParam = curQ?.url?.let { hasQueryParam(it, "n") } ?: false,
+                                    streamHost = curQ?.url.orEmpty(),
+                                    latencyMs = if (lastAttemptStartedMs > 0L) System.currentTimeMillis() - lastAttemptStartedMs else 0L,
+                                    ok = false,
+                                    note = PlaybackDiagnostics.sanitizeText(error.message ?: error.errorCodeName)
+                                )
+                            )
+                        }
+
                         val ctx = appContext
-                        val item = _activeVideo.value
-                        if (isBadHttp && ctx != null && item != null && nextIdx < fallbackQueue.size) {
-                            val resumeAt = player.currentPosition.coerceAtLeast(0L)
+                        val resumeAt = player.currentPosition.coerceAtLeast(0L)
+
+                        // 1. Try next source in fallback queue silently without flashing HTTP 403
+                        val nextIdx = activeIndex + 1
+                        if (isBadHttp && ctx != null && curItem != null && nextIdx < fallbackQueue.size) {
                             activeIndex = nextIdx
-                            val fallbackQuality = fallbackQueue[nextIdx]
+                            val nextQuality = fallbackQueue[nextIdx]
+                            _isRetryingSource.value = true
+                            _loadingStatusText.value = "Подбор источника (${nextQuality.sourceClient.ifBlank { nextQuality.kind.label }})…"
                             mainHandler.post {
-                                loadStreamInternal(ctx, item, fallbackQuality, resumeAt, activeSpeed)
+                                loadStreamInternal(ctx, curItem, nextQuality, resumeAt, activeSpeed, _activeSubtitle.value)
                             }
                             return
                         }
 
-                        val httpCause = generateSequence<Throwable>(error.cause) { it.cause }
-                            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-                            .firstOrNull()
-                        val detail = if (httpCause != null) {
-                            "HTTP ${httpCause.responseCode}"
-                        } else {
-                            error.errorCodeName
+                        // 2. If 403/410 (likely expired signed URL), trigger ONE automatic re-extraction
+                        if ((httpCode == 403 || httpCode == 410 || curQ?.isExpired() == true) &&
+                            curItem != null &&
+                            reextractAttemptedForVideoId != curItem.id
+                        ) {
+                            val cb = onReextractNeeded
+                            if (cb != null) {
+                                reextractAttemptedForVideoId = curItem.id
+                                _isRetryingSource.value = true
+                                _errorMessage.value = null
+                                _loadingStatusText.value = "Обновление ссылки на поток…"
+                                mainHandler.post {
+                                    cb(curItem, resumeAt, curQ?.sourceClient.orEmpty())
+                                }
+                                return
+                            }
                         }
-                        _errorMessage.value = "Ошибка воспроизведения ($detail). Нажмите «Веб-плеер»."
+
+                        val detail = if (httpCode != null) "HTTP $httpCode" else error.errorCodeName
+                        _errorHttpCode.value = httpCode
+                        _errorMessage.value = "Не удалось воспроизвести поток ($detail)"
+                        _isRetryingSource.value = false
                         _isBuffering.value = false
                     }
                 })
@@ -131,26 +290,110 @@ object PlayerHub {
         qualities: List<StreamQuality>,
         preferred: StreamQuality,
         startPositionMs: Long = 0L,
-        speed: Float = 1.0f
+        speed: Float = 1.0f,
+        subtitle: SubtitleTrack? = _activeSubtitle.value,
+        isReextract: Boolean = false
     ) {
+        if (!isReextract && _activeVideo.value?.id != item.id) {
+            reextractAttemptedForVideoId = null
+            _activeSubtitle.value = null
+            _loginRequired.value = false
+            _isVerticalVideo.value = item.isShort
+            _videoAspectRatio.value = if (item.isShort) 9f / 16f else 16f / 9f
+        }
+        val now = System.currentTimeMillis()
         val ordered = buildList {
             add(preferred)
             qualities.forEach { if (it.url != preferred.url) add(it) }
+        }.let { list ->
+            val fresh = list.filter { !it.isExpired(now) }
+            if (fresh.isNotEmpty()) fresh else list
         }
+
+        // If preferred URL already expired before play, trigger re-extract immediately
+        if (preferred.isExpired(now) && ordered.all { it.isExpired(now) } && !isReextract) {
+            val cb = onReextractNeeded
+            if (cb != null && reextractAttemptedForVideoId != item.id) {
+                reextractAttemptedForVideoId = item.id
+                _isRetryingSource.value = true
+                _loadingStatusText.value = "Обновление истёкшей ссылки…"
+                cb(item, startPositionMs, preferred.sourceClient)
+                return
+            }
+        }
+
         fallbackQueue = ordered
         activeIndex = 0
         activeSpeed = speed.coerceIn(0.5f, 2.5f)
-        loadStreamInternal(context, item, preferred, startPositionMs, activeSpeed)
+        _isLiveStream.value = item.isLive
+        _hasEnded.value = false
+        loadStreamInternal(context, item, ordered.first(), startPositionMs, activeSpeed, subtitle)
     }
 
-    fun playStream(
-        context: Context,
-        item: VideoItem,
-        quality: StreamQuality,
-        startPositionMs: Long = 0L,
-        speed: Float = 1.0f
-    ) {
-        playWithFallbacks(context, item, listOf(quality), quality, startPositionMs, speed)
+    fun setUnavailableError(item: VideoItem, message: String, loginRequired: Boolean) {
+        _activeVideo.value = item
+        _isLiveStream.value = item.isLive
+        _durationMs.value = if (item.durationSec > 0L) item.durationSec * 1000L else 0L
+        _isBuffering.value = false
+        _isRetryingSource.value = false
+        _loginRequired.value = loginRequired
+        _errorMessage.value = message
+    }
+
+    fun setLoadingState(item: VideoItem, statusText: String = "Загрузка видео…") {
+        _activeVideo.value = item
+        _isLiveStream.value = item.isLive
+        _durationMs.value = 0L
+        _positionMs.value = 0L
+        _bufferedPositionMs.value = 0L
+        _errorMessage.value = null
+        _errorHttpCode.value = null
+        _loginRequired.value = false
+        _isRetryingSource.value = false
+        _isBuffering.value = true
+        _loadingStatusText.value = statusText
+        _hasEnded.value = false
+        _isVerticalVideo.value = item.isShort
+        _videoAspectRatio.value = if (item.isShort) 9f / 16f else 16f / 9f
+    }
+
+    fun switchToNextFallbackSource(context: Context): Boolean {
+        val item = _activeVideo.value ?: return false
+        val nextIdx = activeIndex + 1
+        if (nextIdx >= fallbackQueue.size) return false
+        activeIndex = nextIdx
+        val nextQ = fallbackQueue[nextIdx]
+        val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: _positionMs.value
+        _isRetryingSource.value = true
+        _loadingStatusText.value = "Переключение на ${nextQ.sourceClient.ifBlank { nextQ.kind.label }}…"
+        loadStreamInternal(context, item, nextQ, pos, activeSpeed, _activeSubtitle.value)
+        return true
+    }
+
+    fun selectSubtitle(context: Context, subtitle: SubtitleTrack?) {
+        _activeSubtitle.value = subtitle
+        val item = _activeVideo.value ?: return
+        val quality = _currentQuality.value ?: return
+        val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: _positionMs.value
+        loadStreamInternal(context, item, quality, pos, activeSpeed, subtitle)
+    }
+
+    private fun buildHttpFactory(headers: Map<String, String>, fallbackUserAgent: String?): DefaultHttpDataSource.Factory {
+        val cleanHeaders = LinkedHashMap<String, String>(headers)
+        val ua = cleanHeaders.remove("User-Agent")
+            ?: cleanHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.let {
+                cleanHeaders.remove(it.key)
+                it.value
+            }
+            ?: fallbackUserAgent
+        return DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
+            .setDefaultRequestProperties(cleanHeaders)
+            .apply {
+                if (!ua.isNullOrBlank()) setUserAgent(ua)
+            }
     }
 
     private fun loadStreamInternal(
@@ -158,44 +401,20 @@ object PlayerHub {
         item: VideoItem,
         quality: StreamQuality,
         startPositionMs: Long,
-        speed: Float
+        speed: Float,
+        subtitle: SubtitleTrack?
     ) {
         val player = getOrCreatePlayer(context)
         _errorMessage.value = null
+        _errorHttpCode.value = null
+        _loginRequired.value = false
         _isBuffering.value = true
         _activeVideo.value = item
         _currentQuality.value = quality
+        _isLiveStream.value = item.isLive
+        lastAttemptStartedMs = System.currentTimeMillis()
 
-        val headers = LinkedHashMap<String, String>()
-        when (item.platform) {
-            VideoPlatform.RUTUBE -> {
-                headers["Referer"] = "https://rutube.ru/"
-                headers["Origin"] = "https://rutube.ru"
-                val rtCookie = WebViewCookieJar.getMergedCookieHeader("https://rutube.ru", "https://www.rutube.ru")
-                if (rtCookie.isNotBlank()) headers["Cookie"] = rtCookie
-            }
-            VideoPlatform.YOUTUBE -> {
-                // Native app clients (IOS / ANDROID_VR / ANDROID) reject web Referer with HTTP 403.
-                // Web clients (WEB / MWEB) expect YouTube Origin/Referer + user cookies.
-                val isWebClient = quality.userAgent?.startsWith("Mozilla/") == true
-                if (isWebClient) {
-                    headers["Origin"] = "https://www.youtube.com"
-                    headers["Referer"] = "https://www.youtube.com/"
-                    val ytCookie = WebViewCookieJar.getMergedCookieHeader("https://www.youtube.com", "https://m.youtube.com")
-                    if (ytCookie.isNotBlank()) headers["Cookie"] = ytCookie
-                }
-                headers["Accept-Language"] = "ru-RU,ru;q=0.9,en;q=0.8"
-            }
-        }
-
-        val dsFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
-            .setDefaultRequestProperties(headers)
-            .apply {
-                quality.userAgent?.takeIf { it.isNotBlank() }?.let { setUserAgent(it) }
-            }
+        val dsFactory = buildHttpFactory(quality.headers, quality.userAgent)
 
         val metadata = MediaMetadata.Builder()
             .setTitle(item.title)
@@ -209,22 +428,42 @@ object PlayerHub {
             .setMediaMetadata(metadata)
             .build()
 
-        val source = when {
+        val baseSource: MediaSource = when {
+            quality.isDash || quality.url.contains(".mpd", ignoreCase = true) -> {
+                DashMediaSource.Factory(dsFactory).createMediaSource(mediaItem)
+            }
             quality.isHls || quality.url.contains(".m3u8", ignoreCase = true) -> {
                 HlsMediaSource.Factory(dsFactory).createMediaSource(mediaItem)
             }
             !quality.audioUrl.isNullOrBlank() -> {
                 val videoSrc = ProgressiveMediaSource.Factory(dsFactory).createMediaSource(mediaItem)
+                val audioHeaders = quality.audioHeaders.ifEmpty { quality.headers }
+                val audioDsFactory = buildHttpFactory(audioHeaders, quality.userAgent)
                 val audioItem = MediaItem.fromUri(quality.audioUrl!!)
-                val audioSrc = ProgressiveMediaSource.Factory(dsFactory).createMediaSource(audioItem)
+                val audioSrc = ProgressiveMediaSource.Factory(audioDsFactory).createMediaSource(audioItem)
                 MergingMediaSource(videoSrc, audioSrc)
             }
             else -> ProgressiveMediaSource.Factory(dsFactory).createMediaSource(mediaItem)
         }
 
-        player.setMediaSource(source)
+        val finalSource = if (subtitle != null && subtitle.url.isNotBlank()) {
+            val subDsFactory = buildHttpFactory(subtitle.headers.ifEmpty { quality.headers }, quality.userAgent)
+            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.url))
+                .setMimeType(subtitle.mimeType)
+                .setLanguage(subtitle.languageCode)
+                .setLabel(subtitle.label)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            val subSource = SingleSampleMediaSource.Factory(subDsFactory)
+                .createMediaSource(subConfig, C.TIME_UNSET)
+            MergingMediaSource(baseSource, subSource)
+        } else {
+            baseSource
+        }
+
+        player.setMediaSource(finalSource)
         player.setPlaybackSpeed(speed.coerceIn(0.5f, 2.5f))
-        if (startPositionMs > 2_000L) {
+        if (startPositionMs > 2_000L && !item.isLive) {
             player.seekTo(startPositionMs)
         }
         player.prepare()
@@ -238,7 +477,30 @@ object PlayerHub {
     fun syncProgress() {
         val p = exoPlayer ?: return
         _positionMs.value = p.currentPosition.coerceAtLeast(0L)
-        if (p.duration > 0L) _durationMs.value = p.duration
+        _bufferedPositionMs.value = p.bufferedPosition.coerceAtLeast(0L)
+        if (p.duration > 0L && p.duration != C.TIME_UNSET) {
+            _durationMs.value = p.duration
+        }
+        if (p.isCurrentMediaItemLive) {
+            _isLiveStream.value = true
+        }
+        val deadline = _sleepDeadlineMs.value
+        if (deadline > 0L && System.currentTimeMillis() >= deadline) {
+            cancelSleepTimer()
+            p.pause()
+        }
+    }
+
+    fun setSleepTimer(option: SleepTimerOption) {
+        _sleepTimerOption.value = option
+        _sleepDeadlineMs.value = if (option.minutes > 0) {
+            System.currentTimeMillis() + option.minutes * 60_000L
+        } else 0L
+    }
+
+    fun cancelSleepTimer() {
+        _sleepTimerOption.value = SleepTimerOption.OFF
+        _sleepDeadlineMs.value = 0L
     }
 
     fun togglePlayPause() {
@@ -250,9 +512,13 @@ object PlayerHub {
         exoPlayer?.pause()
     }
 
+    fun play() {
+        exoPlayer?.play()
+    }
+
     fun seekBy(deltaMs: Long) {
         val p = exoPlayer ?: return
-        val maxDur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        val maxDur = p.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: Long.MAX_VALUE
         val target = (p.currentPosition + deltaMs).coerceIn(0L, maxDur)
         p.seekTo(target)
         _positionMs.value = target
@@ -270,7 +536,6 @@ object PlayerHub {
         exoPlayer?.setPlaybackSpeed(activeSpeed)
     }
 
-    /** Switches ExoPlayer between full video and audio-only background mode (saves battery & traffic). */
     fun setAudioOnly(enabled: Boolean) {
         _isAudioOnly.value = enabled
         val p = exoPlayer ?: return
@@ -291,14 +556,23 @@ object PlayerHub {
         exoPlayer?.clearMediaItems()
         fallbackQueue = emptyList()
         activeIndex = 0
+        reextractAttemptedForVideoId = null
         _isAudioOnly.value = false
         _activeVideo.value = null
         _currentQuality.value = null
+        _activeSubtitle.value = null
         _isPlaying.value = false
         _isBuffering.value = false
+        _isRetryingSource.value = false
+        _isLiveStream.value = false
         _positionMs.value = 0L
+        _bufferedPositionMs.value = 0L
         _durationMs.value = 0L
         _errorMessage.value = null
+        _errorHttpCode.value = null
+        _loginRequired.value = false
+        _hasEnded.value = false
+        cancelSleepTimer()
     }
 
     fun release() {
@@ -309,6 +583,8 @@ object PlayerHub {
         _currentQuality.value = null
         _isPlaying.value = false
         _isBuffering.value = false
+        _isRetryingSource.value = false
+        _isLiveStream.value = false
     }
 }
 

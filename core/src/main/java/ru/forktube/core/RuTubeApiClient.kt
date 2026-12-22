@@ -10,9 +10,12 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * Native RuTube JSON API + HLS (.m3u8) stream client.
- * Sends merged WebView cookies, CSRF token, and optional Bearer token for
- * personalized recommendations, subscriptions, watch history, and profile.
+ * Native RuTube JSON API + HLS (.m3u8) stream client with:
+ * - Category feeds (curated/top/subscriptions/live/bloggers/gaming/auto/movies/science)
+ *   so Home is not flooded by live news streams
+ * - Unified Russian ISO-8601 relative dates & likes parsing
+ * - Related videos fallback (author uploads) for Shorts / vertical clips
+ * - Search filters, pagination, comments (when API responds), and strict per-stream headers
  */
 class RuTubeApiClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -20,21 +23,67 @@ class RuTubeApiClient(
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 ) {
-    suspend fun fetchHome(page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
-        val urls = buildList {
-            if (AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) {
-                add("https://rutube.ru/api/feeds/recommendations/?page=$page&format=json")
+    suspend fun fetchHome(
+        page: Int = 1,
+        category: FeedCategory? = null
+    ): ApiResult<PagedFeed> = withContext(Dispatchers.IO) {
+        val catId = category?.id ?: "home"
+        if (catId == "subscriptions") {
+            return@withContext fetchSubscriptions(page)
+        }
+        val urls = when (catId) {
+            "top" -> listOf(
+                "https://rutube.ru/api/metainfo/top/?page=$page&format=json",
+                "https://rutube.ru/api/video/curated/?page=$page&format=json"
+            )
+            "live" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D1%8D%D1%84%D0%B8%D1%80&is_livestream=true&page=$page&format=json",
+                "https://rutube.ru/api/metainfo/top/?page=$page&format=json"
+            )
+            "bloggers" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D0%B1%D0%BB%D0%BE%D0%B3%D0%B5%D1%80%D1%8B+%D0%BE%D0%B1%D0%B7%D0%BE%D1%80&ordering=-hits&page=$page&format=json"
+            )
+            "gaming" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D0%B8%D0%B3%D1%80%D1%8B+%D0%BF%D1%80%D0%BE%D1%85%D0%BE%D0%B6%D0%B4%D0%B5%D0%BD%D0%B8%D0%B5&ordering=-hits&page=$page&format=json"
+            )
+            "auto" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D0%B0%D0%B2%D1%82%D0%BE+%D0%BE%D0%B1%D0%B7%D0%BE%D1%80&ordering=-hits&page=$page&format=json"
+            )
+            "movies" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D1%84%D0%B8%D0%BB%D1%8C%D0%BC%D1%8B+%D1%88%D0%BE%D1%83&ordering=-hits&page=$page&format=json"
+            )
+            "science" -> listOf(
+                "https://rutube.ru/api/search/video/?query=%D0%BD%D0%B0%D1%83%D0%BA%D0%B0+%D1%82%D0%B5%D1%85%D0%BD%D0%BE%D0%BB%D0%BE%D0%B3%D0%B8%D0%B8&ordering=-hits&page=$page&format=json"
+            )
+            else -> buildList {
+                if (AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) {
+                    add("https://rutube.ru/api/feeds/recommendations/?page=$page&format=json")
+                }
+                add("https://rutube.ru/api/video/curated/?page=$page&format=json")
+                add("https://rutube.ru/api/metainfo/top/?page=$page&format=json")
+                add("https://rutube.ru/api/search/video/?query=%D0%BF%D0%BE%D0%BF%D1%83%D0%BB%D1%8F%D1%80%D0%BD%D0%BE%D0%B5&ordering=-hits&page=$page&format=json")
             }
-            add("https://rutube.ru/api/metainfo/top/?page=$page&format=json")
-            add("https://rutube.ru/api/video/curated/?page=$page&format=json")
-            add("https://rutube.ru/api/search/video/?query=%D0%BD%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8&ordering=-hits&page=$page&format=json")
         }
         var lastError = "Не удалось загрузить ленту RuTube"
         for (url in urls) {
             val res = getJson(url)
             if (res is ApiResult.Success) {
-                val items = parseRuTubeVideoList(res.data)
-                if (items.isNotEmpty()) return@withContext ApiResult.Success(items)
+                var items = parseRuTubeVideoList(res.data)
+                if (catId == "live") {
+                    items = items.filter { it.isLive }.ifEmpty { items }
+                } else if (catId == "home") {
+                    // Push live news streams below regular VODs so Home isn't flooded by live TV channels
+                    items = items.sortedBy { if (it.isLive) 1 else 0 }
+                }
+                if (items.isNotEmpty()) {
+                    val hasNext = res.data.optBoolean("has_next", items.size >= 15)
+                    return@withContext ApiResult.Success(
+                        PagedFeed(
+                            items = items,
+                            continuationToken = if (hasNext) (page + 1).toString() else null
+                        )
+                    )
+                }
             } else if (res is ApiResult.Error) {
                 lastError = res.message
             }
@@ -42,9 +91,9 @@ class RuTubeApiClient(
         ApiResult.Error(lastError)
     }
 
-    suspend fun fetchSubscriptions(page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
+    suspend fun fetchSubscriptions(page: Int = 1): ApiResult<PagedFeed> = withContext(Dispatchers.IO) {
         if (!AccountHelper.isSignedIn(VideoPlatform.RUTUBE)) {
-            return@withContext ApiResult.Success(emptyList())
+            return@withContext ApiResult.Success(PagedFeed(emptyList()))
         }
         val urls = listOf(
             "https://rutube.ru/api/subscription/video/?page=$page&format=json",
@@ -56,12 +105,17 @@ class RuTubeApiClient(
             val res = getJson(url)
             if (res is ApiResult.Success) {
                 val items = parseRuTubeVideoList(res.data)
-                if (items.isNotEmpty()) return@withContext ApiResult.Success(items)
+                if (items.isNotEmpty()) {
+                    val hasNext = res.data.optBoolean("has_next", items.size >= 15)
+                    return@withContext ApiResult.Success(
+                        PagedFeed(items = items, continuationToken = if (hasNext) (page + 1).toString() else null)
+                    )
+                }
             } else if (res is ApiResult.Error) {
                 lastError = res
             }
         }
-        lastError ?: ApiResult.Success(emptyList())
+        lastError ?: ApiResult.Success(PagedFeed(emptyList()))
     }
 
     suspend fun fetchAccountHistory(page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
@@ -83,10 +137,43 @@ class RuTubeApiClient(
         ApiResult.Success(emptyList())
     }
 
-    suspend fun search(query: String, page: Int = 1): ApiResult<List<VideoItem>> = withContext(Dispatchers.IO) {
+    suspend fun search(
+        query: String,
+        page: Int = 1,
+        filters: SearchFilters = SearchFilters()
+    ): ApiResult<List<VideoItem>> = when (val res = searchPaged(query, page, filters)) {
+        is ApiResult.Success -> ApiResult.Success(res.data.items)
+        is ApiResult.Error -> res
+    }
+
+    suspend fun searchPaged(
+        query: String,
+        page: Int = 1,
+        filters: SearchFilters = SearchFilters()
+    ): ApiResult<PagedFeed> = withContext(Dispatchers.IO) {
         val encoded = runCatching { URLEncoder.encode(query.trim(), "UTF-8") }.getOrDefault(query.trim())
-        when (val res = getJson("https://rutube.ru/api/search/video/?query=$encoded&page=$page&format=json")) {
-            is ApiResult.Success -> ApiResult.Success(parseRuTubeVideoList(res.data))
+        val ordering = when (filters.sort) {
+            SearchSort.DATE -> "&ordering=-publication_ts"
+            SearchSort.VIEWS -> "&ordering=-hits"
+            SearchSort.RELEVANCE -> ""
+        }
+        val liveParam = if (filters.type == SearchType.LIVE) "&is_livestream=true" else ""
+        val url = "https://rutube.ru/api/search/video/?query=$encoded$ordering$liveParam&page=$page&format=json"
+        when (val res = getJson(url)) {
+            is ApiResult.Success -> {
+                var items = parseRuTubeVideoList(res.data)
+                if (filters.type == SearchType.LIVE) {
+                    items = items.filter { it.isLive }.ifEmpty { items }
+                }
+                items = when (filters.duration) {
+                    SearchDuration.SHORT -> items.filter { it.durationSec in 1..240 }
+                    SearchDuration.MEDIUM -> items.filter { it.durationSec in 241..1200 }
+                    SearchDuration.LONG -> items.filter { it.durationSec > 1200 }
+                    SearchDuration.ANY -> items
+                }
+                val hasNext = res.data.optBoolean("has_next", items.size >= 15)
+                ApiResult.Success(PagedFeed(items = items, continuationToken = if (hasNext) (page + 1).toString() else null))
+            }
             is ApiResult.Error -> res
         }
     }
@@ -96,13 +183,15 @@ class RuTubeApiClient(
             is ApiResult.Success -> {
                 val videos = parseRuTubeVideoList(res.data)
                 val firstAuthor = videos.firstOrNull()
+                val hasNext = res.data.optBoolean("has_next", videos.size >= 15)
                 ApiResult.Success(
                     ChannelDetails(
                         id = channelId,
                         platform = VideoPlatform.RUTUBE,
                         name = firstAuthor?.channelName?.ifBlank { "Канал $channelId" } ?: "Канал $channelId",
                         avatarUrl = firstAuthor?.channelAvatarUrl.orEmpty(),
-                        videos = videos
+                        videos = videos,
+                        continuationToken = if (hasNext) (page + 1).toString() else null
                     )
                 )
             }
@@ -119,12 +208,17 @@ class RuTubeApiClient(
             val res = getJson(url)
             if (res is ApiResult.Success) {
                 val obj = res.data
-                val name = obj.optString("name")
-                    .ifBlank { obj.optString("username") }
-                    .ifBlank { obj.optString("email") }
-                val avatar = obj.optString("avatar_url")
-                    .ifBlank { obj.optJSONObject("avatar")?.optString("url").orEmpty() }
-                if (name.isNotBlank() || obj.optLong("id", 0L) > 0L) {
+                val userObj = obj.optJSONObject("user") ?: obj
+                val name = userObj.optString("name")
+                    .ifBlank { userObj.optString("username") }
+                    .ifBlank { userObj.optString("email") }
+                val avatar = normalizeUrl(
+                    userObj.optString("avatar_url")
+                        .ifBlank { userObj.optJSONObject("avatar")?.optString("url").orEmpty() }
+                        .ifBlank { userObj.optString("photo") }
+                        .ifBlank { obj.optString("avatar_url") }
+                )
+                if (name.isNotBlank() || userObj.optLong("id", 0L) > 0L) {
                     return@withContext AccountProfile(
                         signedIn = true,
                         displayName = name.ifBlank { "RuTube аккаунт" },
@@ -137,7 +231,28 @@ class RuTubeApiClient(
         AccountProfile(signedIn = true, displayName = "RuTube аккаунт", subtitle = "Сессия активна")
     }
 
+    suspend fun fetchComments(videoId: String, page: Int = 1): ApiResult<CommentsPage> = withContext(Dispatchers.IO) {
+        val urls = listOf(
+            "https://rutube.ru/api/comments/video/$videoId/?page=$page&format=json",
+            "https://rutube.ru/api/video/$videoId/comments/?page=$page&format=json"
+        )
+        for (url in urls) {
+            val res = getJson(url)
+            if (res is ApiResult.Success) {
+                val parsed = parseRuTubeComments(res.data)
+                if (parsed.isNotEmpty()) {
+                    val hasNext = res.data.optBoolean("has_next", false)
+                    return@withContext ApiResult.Success(
+                        CommentsPage(parsed, if (hasNext) (page + 1).toString() else null)
+                    )
+                }
+            }
+        }
+        ApiResult.Success(CommentsPage(emptyList(), null))
+    }
+
     suspend fun fetchVideoDetails(videoId: String): ApiResult<VideoDetails> = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
         val fallbackWebUrl = "https://rutube.ru/video/$videoId/"
         val metaRes = getJson("https://rutube.ru/api/video/$videoId/?format=json")
         val optionsRes = getJson("https://rutube.ru/api/play/options/$videoId/?format=json&no_404=true&referer=https://rutube.ru/")
@@ -145,7 +260,29 @@ class RuTubeApiClient(
 
         val meta = (metaRes as? ApiResult.Success)?.data
         val opts = (optionsRes as? ApiResult.Success)?.data
-        val qualities = opts?.let { parseRuTubePlayOptions(it) }.orEmpty()
+        val playbackHeaders = buildPlaybackHeaders()
+        val qualities = opts?.let { parseRuTubePlayOptions(it, playbackHeaders) }.orEmpty()
+
+        val latency = System.currentTimeMillis() - started
+        val firstSample = qualities.firstOrNull()
+        PlaybackDiagnostics.record(
+            PlaybackDiagnosticEntry(
+                timestampMs = System.currentTimeMillis(),
+                platform = VideoPlatform.RUTUBE,
+                videoId = videoId,
+                stage = PlaybackEventStage.EXTRACTION,
+                sourceClient = "RuTube",
+                streamType = firstSample?.kind?.label ?: "none",
+                quality = firstSample?.shortLabel ?: "-",
+                httpCode = if (qualities.isNotEmpty()) 200 else null,
+                playabilityStatus = if (qualities.isNotEmpty()) "OK" else "EMPTY",
+                withAuth = AccountHelper.isSignedIn(VideoPlatform.RUTUBE),
+                streamHost = firstSample?.url.orEmpty(),
+                latencyMs = latency,
+                ok = qualities.isNotEmpty(),
+                note = if (qualities.isNotEmpty()) "streams=${qualities.size}" else ((optionsRes as? ApiResult.Error)?.message ?: "empty options")
+            )
+        )
 
         if (meta == null && qualities.isEmpty()) {
             val errMsg = (optionsRes as? ApiResult.Error)?.message
@@ -155,44 +292,95 @@ class RuTubeApiClient(
         }
 
         val author = meta?.optJSONObject("author") ?: opts?.optJSONObject("author")
-        val durationSec = meta?.optLong("duration", 0L)
+        val authorId = author?.optString("id").orEmpty()
+        val rawDur = meta?.optLong("duration", 0L)
             ?: opts?.optLong("duration", 0L)?.div(1000L)
             ?: 0L
         val hits = meta?.optLong("hits", 0L) ?: 0L
-        val isLive = meta?.optBoolean("is_livestream", false) == true || opts?.optBoolean("live_streams", false) == true
+        val hasLiveHls = (opts?.optJSONObject("live_streams")?.optJSONArray("hls")?.length() ?: 0) > 0
+        val explicitLive = meta?.optBoolean("is_livestream", false) == true || hasLiveHls
+        val (safeLive, safeDur) = resolveIsLiveAndDuration(explicitLive, rawDur)
         val title = meta?.optString("title").orEmpty()
             .ifBlank { opts?.optString("title").orEmpty() }
             .ifBlank { "Видео RuTube" }
-        val thumb = meta?.optString("thumbnail_url").orEmpty()
-            .ifBlank { opts?.optString("thumbnail_url").orEmpty() }
-        val related = (similarRes as? ApiResult.Success)?.data?.let { parseRuTubeVideoList(it) }.orEmpty()
+        val thumb = normalizeUrl(
+            meta?.optString("thumbnail_url").orEmpty()
+                .ifBlank { opts?.optString("thumbnail_url").orEmpty() }
+        )
+        val pubRaw = meta?.optString("publication_ts").orEmpty()
+            .ifBlank { meta?.optString("created_ts").orEmpty() }
+        val likeCount = meta?.optLong("like_count", 0L)?.takeIf { it > 0L }
+            ?: meta?.optJSONObject("votes")?.optLong("up", 0L)?.takeIf { it > 0L }
+            ?: 0L
+        val likesText = if (likeCount > 0L) formatCompactCount(likeCount) else ""
+
+        // Related videos fallback (critical for Shorts & vertical RuTube clips where /similar/ returns empty)
+        var related = (similarRes as? ApiResult.Success)?.data
+            ?.let { parseRuTubeVideoList(it) }
+            .orEmpty()
             .filter { it.id != videoId }
             .take(24)
+
+        if (related.isEmpty() && authorId.isNotBlank()) {
+            val authorVideos = getJson("https://rutube.ru/api/video/person/$authorId/?page=1&format=json")
+            related = (authorVideos as? ApiResult.Success)?.data
+                ?.let { parseRuTubeVideoList(it) }
+                .orEmpty()
+                .filter { it.id != videoId }
+                .take(20)
+        }
+        if (related.isEmpty()) {
+            val topRes = getJson("https://rutube.ru/api/metainfo/top/?page=1&format=json")
+            related = (topRes as? ApiResult.Success)?.data
+                ?.let { parseRuTubeVideoList(it) }
+                .orEmpty()
+                .filter { it.id != videoId }
+                .take(16)
+        }
+
+        val isShort = meta?.optBoolean("is_vertical", false) == true ||
+            meta?.optString("video_url").orEmpty().contains("/shorts/", ignoreCase = true) ||
+            (safeDur in 1..60 && meta?.optBoolean("is_shorts", false) == true)
 
         val item = VideoItem(
             id = videoId,
             platform = VideoPlatform.RUTUBE,
             title = title,
             channelName = author?.optString("name").orEmpty(),
-            channelId = author?.optString("id").orEmpty(),
-            channelAvatarUrl = author?.optString("avatar_url").orEmpty(),
+            channelId = authorId,
+            channelAvatarUrl = normalizeUrl(author?.optString("avatar_url").orEmpty()),
             thumbnailUrl = thumb,
-            durationText = if (isLive) "ЭФИР" else formatDurationSeconds(durationSec),
-            durationSec = durationSec,
-            viewsText = if (hits > 0) "${formatCompactCount(hits)} просмотров" else "",
-            isLive = isLive
+            durationText = formatDurationBadge(safeLive, safeDur),
+            durationSec = safeDur,
+            viewsText = formatViewsLabel(hits),
+            publishedText = RelativeDateFormatter.format(pubRaw),
+            publishedRaw = pubRaw,
+            likesText = likesText,
+            isLive = safeLive,
+            isShort = isShort
         )
 
         ApiResult.Success(
             VideoDetails(
                 item = item,
                 description = meta?.optString("description").orEmpty(),
+                likesText = likesText,
                 qualities = qualities,
                 related = related,
-                fallbackWebUrl = fallbackWebUrl
+                fallbackWebUrl = fallbackWebUrl,
+                playabilityStatus = if (qualities.isNotEmpty()) "OK" else "EMPTY"
             )
         )
     }
+
+    private fun buildPlaybackHeaders(): Map<String, String> =
+        YouTubeInnerTubeClient.buildStreamPlaybackHeaders(
+            platform = VideoPlatform.RUTUBE,
+            isWebClient = true,
+            originUrl = "https://rutube.ru",
+            userAgent = DESKTOP_UA,
+            cookieHeader = WebViewCookieJar.getMergedCookieHeader("https://rutube.ru", "https://www.rutube.ru")
+        )
 
     private fun getJson(url: String): ApiResult<JSONObject> = runCatching {
         val reqBuilder = Request.Builder()
@@ -229,12 +417,29 @@ class RuTubeApiClient(
             ApiResult.Success(obj)
         }
     }.getOrElse { err ->
-        ApiResult.Error(err.localizedMessage ?: "Ошибка сети RuTube", err)
+        ApiResult.Error(PlaybackDiagnostics.sanitizeText(err.localizedMessage ?: "Ошибка сети RuTube"), err)
     }
 
     companion object {
         const val DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+
+        val DEFAULT_CATEGORIES: List<FeedCategory> = listOf(
+            FeedCategory("home", "Главная", VideoPlatform.RUTUBE),
+            FeedCategory("top", "Топ", VideoPlatform.RUTUBE),
+            FeedCategory("subscriptions", "Подписки", VideoPlatform.RUTUBE),
+            FeedCategory("live", "Эфиры", VideoPlatform.RUTUBE),
+            FeedCategory("bloggers", "Блогеры", VideoPlatform.RUTUBE),
+            FeedCategory("gaming", "Игры", VideoPlatform.RUTUBE),
+            FeedCategory("auto", "Авто", VideoPlatform.RUTUBE),
+            FeedCategory("movies", "Фильмы/Шоу", VideoPlatform.RUTUBE),
+            FeedCategory("science", "Наука", VideoPlatform.RUTUBE)
+        )
+
+        private fun normalizeUrl(raw: String): String {
+            val clean = raw.trim()
+            return if (clean.startsWith("//")) "https:$clean" else clean
+        }
 
         fun parseRuTubeVideoList(root: JSONObject): List<VideoItem> {
             val arr = root.optJSONArray("results")
@@ -243,17 +448,23 @@ class RuTubeApiClient(
             val out = LinkedHashMap<String, VideoItem>()
             for (i in 0 until arr.length()) {
                 val raw = arr.optJSONObject(i) ?: continue
-                // History endpoints sometimes wrap the video inside a nested "video" object
                 val obj = raw.optJSONObject("video") ?: raw
                 val id = obj.optString("id")
                 if (id.length < 8) continue
                 val title = obj.optString("title")
                 if (title.isBlank()) continue
                 val author = obj.optJSONObject("author")
-                val durationSec = obj.optLong("duration", 0L)
+                val rawDur = obj.optLong("duration", 0L)
                 val hits = obj.optLong("hits", 0L)
-                val isLive = obj.optBoolean("is_livestream", false)
-                val pub = obj.optString("publication_ts").take(10)
+                val explicitLive = obj.optBoolean("is_livestream", false)
+                val (safeLive, safeDur) = resolveIsLiveAndDuration(explicitLive, rawDur)
+                val pubRaw = obj.optString("publication_ts")
+                    .ifBlank { obj.optString("created_ts") }
+                val likes = obj.optLong("like_count", 0L)
+                val isShort = obj.optBoolean("is_vertical", false) ||
+                    obj.optBoolean("is_shorts", false) ||
+                    obj.optString("video_url").contains("/shorts/", ignoreCase = true)
+
                 out.putIfAbsent(
                     id,
                     VideoItem(
@@ -262,20 +473,30 @@ class RuTubeApiClient(
                         title = title,
                         channelName = author?.optString("name").orEmpty(),
                         channelId = author?.optString("id").orEmpty(),
-                        channelAvatarUrl = author?.optString("avatar_url").orEmpty(),
-                        thumbnailUrl = obj.optString("thumbnail_url"),
-                        durationText = if (isLive) "ЭФИР" else formatDurationSeconds(durationSec),
-                        durationSec = durationSec,
-                        viewsText = if (hits > 0) "${formatCompactCount(hits)} просмотров" else "",
-                        publishedText = pub,
-                        isLive = isLive
+                        channelAvatarUrl = normalizeUrl(author?.optString("avatar_url").orEmpty()),
+                        thumbnailUrl = normalizeUrl(obj.optString("thumbnail_url")),
+                        durationText = formatDurationBadge(safeLive, safeDur),
+                        durationSec = safeDur,
+                        viewsText = formatViewsLabel(hits),
+                        publishedText = RelativeDateFormatter.format(pubRaw),
+                        publishedRaw = pubRaw,
+                        likesText = if (likes > 0L) formatCompactCount(likes) else "",
+                        isLive = safeLive,
+                        isShort = isShort
                     )
                 )
             }
             return out.values.toList()
         }
 
-        fun parseRuTubePlayOptions(opts: JSONObject): List<StreamQuality> {
+        fun parseRuTubePlayOptions(
+            opts: JSONObject,
+            headers: Map<String, String> = mapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Origin" to "https://rutube.ru",
+                "Referer" to "https://rutube.ru/"
+            )
+        ): List<StreamQuality> {
             val out = mutableListOf<StreamQuality>()
             val balancer = opts.optJSONObject("video_balancer")
             val m3u8 = balancer?.optString("m3u8").orEmpty()
@@ -285,19 +506,25 @@ class RuTubeApiClient(
                     label = "Авто (HLS)",
                     url = m3u8,
                     mimeType = "application/x-mpegURL",
-                    height = 1080,
+                    height = 0,
                     isHls = true,
-                    userAgent = DESKTOP_UA
+                    userAgent = DESKTOP_UA,
+                    headers = headers,
+                    sourceClient = "RuTube",
+                    expiresAtMs = parseStreamExpiryMs(m3u8)
                 )
             }
             if (def.isNotBlank() && def.startsWith("http") && def != m3u8) {
                 out += StreamQuality(
-                    label = "Резервный (HLS)",
+                    label = "Авто (резерв)",
                     url = def,
-                    mimeType = "application/x-mpegURL",
-                    height = 720,
+                    mimeType = if (def.contains(".m3u8")) "application/x-mpegURL" else "video/mp4",
+                    height = 0,
                     isHls = def.contains(".m3u8"),
-                    userAgent = DESKTOP_UA
+                    userAgent = DESKTOP_UA,
+                    headers = headers,
+                    sourceClient = "RuTube",
+                    expiresAtMs = parseStreamExpiryMs(def)
                 )
             }
             val liveStreams = opts.optJSONObject("live_streams")?.optJSONArray("hls")
@@ -306,18 +533,44 @@ class RuTubeApiClient(
                     val liveUrl = liveStreams.optJSONObject(i)?.optString("url").orEmpty()
                     if (liveUrl.isNotBlank()) {
                         out += StreamQuality(
-                            label = "Прямой эфир",
+                            label = "Авто (эфир HLS)",
                             url = liveUrl,
                             mimeType = "application/x-mpegURL",
-                            height = 1080,
+                            height = 0,
                             isHls = true,
-                            userAgent = DESKTOP_UA
+                            userAgent = DESKTOP_UA,
+                            headers = headers,
+                            sourceClient = "RuTube",
+                            expiresAtMs = parseStreamExpiryMs(liveUrl)
                         )
                         break
                     }
                 }
             }
             return out.distinctBy { it.url }
+        }
+
+        fun parseRuTubeComments(root: JSONObject): List<CommentItem> {
+            val arr = root.optJSONArray("results") ?: return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").ifBlank { i.toString() }
+                    val text = obj.optString("text").ifBlank { obj.optString("body") }.trim()
+                    if (text.isBlank()) continue
+                    val author = obj.optJSONObject("author")
+                    add(
+                        CommentItem(
+                            id = id,
+                            authorName = author?.optString("name").orEmpty().ifBlank { "Пользователь" },
+                            authorAvatarUrl = normalizeUrl(author?.optString("avatar_url").orEmpty()),
+                            text = text,
+                            publishedText = RelativeDateFormatter.format(obj.optString("created_ts")),
+                            likesText = obj.optInt("likes_number", 0).takeIf { it > 0 }?.toString().orEmpty()
+                        )
+                    )
+                }
+            }
         }
     }
 }
