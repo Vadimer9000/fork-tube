@@ -1,18 +1,24 @@
 package ru.forktube.app
 
 import android.Manifest
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.app.UiModeManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -86,7 +92,31 @@ class MainActivity : ComponentActivity() {
     private val pairStatusMessage = MutableStateFlow<String?>(null)
     private val fallbackWeb = MutableStateFlow<Pair<String, String>?>(null)
     private val inPipMode = MutableStateFlow(false)
+    private val phoneFullscreen = MutableStateFlow(false)
     private val tvOverlayWake = MutableStateFlow(0)
+    private var lastBackPressMs: Long = 0L
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE_PLAY -> {
+                    PlayerHub.togglePlayPause()
+                    updatePipParams()
+                }
+                ACTION_PIP_AUDIO_ONLY -> {
+                    // Switch to pure background audio and hide the floating PiP window
+                    PlayerHub.setAudioOnly(true)
+                    if (!PlayerHub.isPlaying.value) {
+                        PlayerHub.getOrCreatePlayer(this@MainActivity).play()
+                    }
+                    moveTaskToBack(true)
+                }
+                ACTION_PIP_SEEK_FWD -> {
+                    PlayerHub.seekBy(10_000L)
+                }
+            }
+        }
+    }
 
     @Volatile private var activeSegments: List<SponsorSegment> = emptyList()
     private val skippedSegmentIds = HashSet<String>()
@@ -113,6 +143,13 @@ class MainActivity : ComponentActivity() {
                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+
+        val pipFilter = IntentFilter().apply {
+            addAction(ACTION_PIP_TOGGLE_PLAY)
+            addAction(ACTION_PIP_AUDIO_ONLY)
+            addAction(ACTION_PIP_SEEK_FWD)
+        }
+        ContextCompat.registerReceiver(this, pipReceiver, pipFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
         val detectedTv = isTelevisionDevice()
 
@@ -174,6 +211,9 @@ class MainActivity : ComponentActivity() {
             val durationMs by PlayerHub.durationMs.collectAsStateWithLifecycle()
             val playerErr by PlayerHub.errorMessage.collectAsStateWithLifecycle()
             val selectedQuality by PlayerHub.currentQuality.collectAsStateWithLifecycle()
+            val audioOnly by PlayerHub.isAudioOnly.collectAsStateWithLifecycle()
+            val looping by PlayerHub.isLooping.collectAsStateWithLifecycle()
+            val isFullscreen by phoneFullscreen.collectAsStateWithLifecycle()
 
             val pip by inPipMode.collectAsStateWithLifecycle()
             val authTarget by authPlatform.collectAsStateWithLifecycle()
@@ -230,11 +270,29 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Keep Android 12+ auto-enter PiP params synced with current playback state
+            LaunchedEffect(settings.uiMode, settings.backgroundPlayEnabled, isPlaying, expanded, audioOnly) {
+                updatePipParams()
+            }
+
+            LaunchedEffect(isFullscreen, settings.uiMode) {
+                if (settings.uiMode == UiMode.PHONE) {
+                    if (isFullscreen) {
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        setSystemBarsHidden(true)
+                    } else {
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        setSystemBarsHidden(false)
+                    }
+                }
+            }
+
             BackHandler(enabled = true) {
                 when {
                     fallback != null -> fallbackWeb.value = null
                     tvQrTarget != null -> showTvQr.value = null
                     authTarget != null -> authPlatform.value = null
+                    isFullscreen -> phoneFullscreen.value = false
                     expanded -> {
                         if (settings.uiMode == UiMode.TV) {
                             playerExpanded.value = false
@@ -247,7 +305,19 @@ class MainActivity : ComponentActivity() {
                     showPhoneSettings -> showPhoneSettings = false
                     settings.uiMode == UiMode.PHONE && phoneTab != AppTab.HOME -> phoneTab = AppTab.HOME
                     settings.uiMode == UiMode.TV && tvSection != TvSection.HOME -> tvSection = TvSection.HOME
-                    else -> finish()
+                    else -> {
+                        val now = System.currentTimeMillis()
+                        if (now - lastBackPressMs < 2000L) {
+                            finish()
+                        } else {
+                            lastBackPressMs = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Нажмите «Назад» ещё раз для выхода",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             }
 
@@ -310,7 +380,7 @@ class MainActivity : ComponentActivity() {
                         Box(modifier = Modifier.fillMaxSize().background(ForkTubeColors.Background)) {
                             if (expanded) {
                                 val curItem = activeDetails?.item ?: activeVideo
-                                PhoneVideoPlayerScreen(
+                                PhoneGestureVideoPlayerScreen(
                                     details = activeDetails,
                                     isLoadingDetails = isVideoLoading,
                                     detailsError = detailsErr,
@@ -321,28 +391,45 @@ class MainActivity : ComponentActivity() {
                                     playerError = playerErr,
                                     selectedQuality = selectedQuality,
                                     playbackSpeed = settings.playbackSpeed,
+                                    isAudioOnly = audioOnly,
+                                    isLooping = looping,
+                                    isFullscreen = isFullscreen,
                                     isSubscribed = curItem != null && libraryDb.isSubscribed(curItem.platform, curItem.channelId),
                                     inWatchLater = curItem != null && libraryDb.isInWatchLater(curItem.platform, curItem.id),
                                     inPipMode = pip,
                                     watchLaterIds = watchLaterIds,
-                                    onMinimize = { playerExpanded.value = false },
+                                    onMinimize = {
+                                        phoneFullscreen.value = false
+                                        playerExpanded.value = false
+                                    },
                                     onRetry = { curItem?.let { openVideo(it) } },
                                     onSelectQuality = { q -> selectQuality(q) },
                                     onSetSpeed = { spd ->
                                         settingsStore.update { it.copy(playbackSpeed = spd) }
                                         PlayerHub.setSpeed(spd)
                                     },
+                                    onToggleAudioOnly = {
+                                        PlayerHub.setAudioOnly(!audioOnly)
+                                    },
+                                    onToggleLoop = { PlayerHub.toggleLoop() },
+                                    onToggleFullscreen = { phoneFullscreen.value = !phoneFullscreen.value },
                                     onToggleSubscribe = { ref ->
                                         libraryDb.toggleSubscription(ref)
                                     },
                                     onToggleWatchLater = { item -> libraryDb.toggleWatchLater(item) },
                                     onOpenChannel = { ref ->
+                                        phoneFullscreen.value = false
                                         playerExpanded.value = false
                                         openChannel(ref)
                                     },
                                     onOpenRelated = { rel -> openVideo(rel) },
                                     onEnterPip = { enterPip() },
+                                    onOpenSignIn = {
+                                        phoneFullscreen.value = false
+                                        authPlatform.value = curItem?.platform ?: settings.platform
+                                    },
                                     onOpenFallbackWeb = { title, url ->
+                                        phoneFullscreen.value = false
                                         PlayerHub.pause()
                                         fallbackWeb.value = title to url
                                     }
@@ -881,8 +968,10 @@ class MainActivity : ComponentActivity() {
         if (s.uiMode == UiMode.PHONE &&
             s.backgroundPlayEnabled &&
             PlayerHub.isPlaying.value &&
-            playerExpanded.value
+            !PlayerHub.isAudioOnly.value &&
+            PlayerHub.activeVideo.value != null
         ) {
+            playerExpanded.value = true
             enterPip()
         }
     }
@@ -890,14 +979,77 @@ class MainActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPipMode.value = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            phoneFullscreen.value = false
+            updatePipParams()
+        }
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val playing = PlayerHub.isPlaying.value
+        val togglePlayIntent = PendingIntent.getBroadcast(
+            this,
+            101,
+            Intent(ACTION_PIP_TOGGLE_PLAY).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val audioOnlyIntent = PendingIntent.getBroadcast(
+            this,
+            102,
+            Intent(ACTION_PIP_AUDIO_ONLY).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val seekFwdIntent = PendingIntent.getBroadcast(
+            this,
+            103,
+            Intent(ACTION_PIP_SEEK_FWD).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val actions = listOf(
+            RemoteAction(
+                Icon.createWithResource(this, if (playing) R.drawable.ic_pip_pause else R.drawable.ic_pip_play),
+                if (playing) "Пауза" else "Играть",
+                if (playing) "Пауза" else "Воспроизвести",
+                togglePlayIntent
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_pip_headphones),
+                "Фон",
+                "Только звук (фон)",
+                audioOnlyIntent
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_pip_forward),
+                "+10с",
+                "Вперёд на 10 секунд",
+                seekFwdIntent
+            )
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val s = settingsStore.settings.value
+            val autoEnter = s.uiMode == UiMode.PHONE &&
+                s.backgroundPlayEnabled &&
+                playing &&
+                !PlayerHub.isAudioOnly.value &&
+                PlayerHub.activeVideo.value != null
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams() {
+        runCatching {
+            setPictureInPictureParams(buildPipParams())
+        }
     }
 
     private fun enterPip() {
         runCatching {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
-                .build()
-            enterPictureInPictureMode(params)
+            enterPictureInPictureMode(buildPipParams())
         }
     }
 
@@ -914,9 +1066,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(pipReceiver) }
         if (!PlayerHub.isPlaying.value || !settingsStore.settings.value.backgroundPlayEnabled) {
             PlayerHub.release()
         }
         super.onDestroy()
+    }
+
+    private companion object {
+        const val ACTION_PIP_TOGGLE_PLAY = "ru.forktube.app.PIP_TOGGLE_PLAY"
+        const val ACTION_PIP_AUDIO_ONLY = "ru.forktube.app.PIP_AUDIO_ONLY"
+        const val ACTION_PIP_SEEK_FWD = "ru.forktube.app.PIP_SEEK_FWD"
     }
 }

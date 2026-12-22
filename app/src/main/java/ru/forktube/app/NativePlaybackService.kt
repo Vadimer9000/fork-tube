@@ -66,6 +66,12 @@ object PlayerHub {
     private val _activeVideo = MutableStateFlow<VideoItem?>(null)
     val activeVideo: StateFlow<VideoItem?> = _activeVideo.asStateFlow()
 
+    private val _isAudioOnly = MutableStateFlow(false)
+    val isAudioOnly: StateFlow<Boolean> = _isAudioOnly.asStateFlow()
+
+    private val _isLooping = MutableStateFlow(false)
+    val isLooping: StateFlow<Boolean> = _isLooping.asStateFlow()
+
     fun getOrCreatePlayer(context: Context): ExoPlayer {
         appContext = context.applicationContext
         exoPlayer?.let { return it }
@@ -169,7 +175,15 @@ object PlayerHub {
                 if (rtCookie.isNotBlank()) headers["Cookie"] = rtCookie
             }
             VideoPlatform.YOUTUBE -> {
-                // Important: YouTube IOS / ANDROID_VR / ANDROID stream URLs reject requests with web Referer (HTTP 403).
+                // Native app clients (IOS / ANDROID_VR / ANDROID) reject web Referer with HTTP 403.
+                // Web clients (WEB / MWEB) expect YouTube Origin/Referer + user cookies.
+                val isWebClient = quality.userAgent?.startsWith("Mozilla/") == true
+                if (isWebClient) {
+                    headers["Origin"] = "https://www.youtube.com"
+                    headers["Referer"] = "https://www.youtube.com/"
+                    val ytCookie = WebViewCookieJar.getMergedCookieHeader("https://www.youtube.com", "https://m.youtube.com")
+                    if (ytCookie.isNotBlank()) headers["Cookie"] = ytCookie
+                }
                 headers["Accept-Language"] = "ru-RU,ru;q=0.9,en;q=0.8"
             }
         }
@@ -256,11 +270,28 @@ object PlayerHub {
         exoPlayer?.setPlaybackSpeed(activeSpeed)
     }
 
+    /** Switches ExoPlayer between full video and audio-only background mode (saves battery & traffic). */
+    fun setAudioOnly(enabled: Boolean) {
+        _isAudioOnly.value = enabled
+        val p = exoPlayer ?: return
+        p.trackSelectionParameters = p.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, enabled)
+            .build()
+    }
+
+    fun toggleLoop() {
+        val next = !_isLooping.value
+        _isLooping.value = next
+        exoPlayer?.repeatMode = if (next) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
     fun stopAndClear() {
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
         fallbackQueue = emptyList()
         activeIndex = 0
+        _isAudioOnly.value = false
         _activeVideo.value = null
         _currentQuality.value = null
         _isPlaying.value = false

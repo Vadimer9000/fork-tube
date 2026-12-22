@@ -140,44 +140,85 @@ class YouTubeInnerTubeClient(
     suspend fun fetchVideoDetails(videoId: String): ApiResult<VideoDetails> = withContext(Dispatchers.IO) {
         val fallbackWebUrl = "https://m.youtube.com/watch?v=$videoId"
 
-        // Order optimized for ExoPlayer direct playback reliability (no Referer header sent!)
-        val clientProfiles = listOf(
-            PlayerProfile(
-                name = "IOS",
-                version = "20.11.6",
-                userAgent = "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)",
-                extraClientFields = mapOf(
-                    "deviceMake" to "Apple",
-                    "deviceModel" to "iPhone10,4",
-                    "osName" to "iOS",
-                    "osVersion" to "16.7.7"
-                ),
-                sendAuth = false
-            ),
-            PlayerProfile(
-                name = "ANDROID_VR",
-                version = "1.65.10",
-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                extraClientFields = mapOf(
-                    "deviceMake" to "Oculus",
-                    "deviceModel" to "Quest 3",
-                    "osName" to "Android",
-                    "osVersion" to "12L"
-                ),
-                sendAuth = false
-            ),
-            PlayerProfile(
-                name = "ANDROID",
-                version = "20.10.38",
-                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; ru_RU) gzip",
-                extraClientFields = mapOf(
-                    "androidSdkVersion" to 34,
-                    "osName" to "Android",
-                    "osVersion" to "14"
-                ),
-                sendAuth = false
+        val signedIn = AccountHelper.isSignedIn(VideoPlatform.YOUTUBE)
+
+        // When signed in, attach the user's legitimate session to compatible clients first
+        // so YouTube recognizes the authenticated account instead of prompting as anonymous.
+        val clientProfiles = buildList {
+            if (signedIn) {
+                add(
+                    PlayerProfile(
+                        name = "MWEB",
+                        version = "2.20250601.00.00",
+                        userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36",
+                        extraClientFields = mapOf("osName" to "Android", "osVersion" to "14"),
+                        sendAuth = true
+                    )
+                )
+                add(
+                    PlayerProfile(
+                        name = "WEB",
+                        version = WEB_CLIENT_VERSION,
+                        userAgent = WEB_USER_AGENT,
+                        sendAuth = true
+                    )
+                )
+                add(
+                    PlayerProfile(
+                        name = "ANDROID",
+                        version = "20.10.38",
+                        userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; ru_RU) gzip",
+                        extraClientFields = mapOf(
+                            "androidSdkVersion" to 34,
+                            "osName" to "Android",
+                            "osVersion" to "14"
+                        ),
+                        sendAuth = true
+                    )
+                )
+            }
+            add(
+                PlayerProfile(
+                    name = "IOS",
+                    version = "20.11.6",
+                    userAgent = "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)",
+                    extraClientFields = mapOf(
+                        "deviceMake" to "Apple",
+                        "deviceModel" to "iPhone10,4",
+                        "osName" to "iOS",
+                        "osVersion" to "16.7.7"
+                    ),
+                    sendAuth = false
+                )
             )
-        )
+            add(
+                PlayerProfile(
+                    name = "ANDROID_VR",
+                    version = "1.65.10",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    extraClientFields = mapOf(
+                        "deviceMake" to "Oculus",
+                        "deviceModel" to "Quest 3",
+                        "osName" to "Android",
+                        "osVersion" to "12L"
+                    ),
+                    sendAuth = false
+                )
+            )
+            add(
+                PlayerProfile(
+                    name = "ANDROID",
+                    version = "20.10.38",
+                    userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; ru_RU) gzip",
+                    extraClientFields = mapOf(
+                        "androidSdkVersion" to 34,
+                        "osName" to "Android",
+                        "osVersion" to "14"
+                    ),
+                    sendAuth = false
+                )
+            )
+        }
 
         val collectedQualities = mutableListOf<StreamQuality>()
         var videoDetailsJson: JSONObject? = null
@@ -352,6 +393,9 @@ class YouTubeInnerTubeClient(
             .put("clientVersion", profile.version)
             .put("hl", "ru")
             .put("gl", "RU")
+        if (visitorData.isNotBlank()) {
+            clientObj.put("visitorData", visitorData)
+        }
         profile.extraClientFields.forEach { (k, v) -> clientObj.put(k, v) }
 
         val payload = JSONObject()
@@ -366,12 +410,22 @@ class YouTubeInnerTubeClient(
             .header("Content-Type", "application/json")
             .header("User-Agent", profile.userAgent)
 
+        if (visitorData.isNotBlank()) {
+            reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
+
         if (profile.sendAuth) {
-            val rawCookie = WebViewCookieJar.getMergedCookieHeader("https://www.youtube.com", "https://m.youtube.com")
+            val rawCookie = WebViewCookieJar.getMergedCookieHeader(
+                "https://www.youtube.com",
+                "https://m.youtube.com",
+                "https://youtube.com"
+            )
             if (rawCookie.isNotBlank()) reqBuilder.header("Cookie", rawCookie)
-            AccountHelper.buildYouTubeAuthHeader()?.let { auth ->
+            AccountHelper.buildYouTubeAuthHeader("https://www.youtube.com")?.let { auth ->
                 reqBuilder.header("Authorization", auth)
                 reqBuilder.header("X-Goog-AuthUser", "0")
+                reqBuilder.header("Origin", "https://www.youtube.com")
+                reqBuilder.header("X-Origin", "https://www.youtube.com")
             }
         }
 
