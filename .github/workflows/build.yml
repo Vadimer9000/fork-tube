@@ -1,9 +1,10 @@
-name: Build ForkTube (Unified Phone & TV)
+name: Build ForkTube APK
 
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -12,16 +13,18 @@ concurrency:
 
 jobs:
   build:
-    name: Test & Build Unified APK
+    name: Test, Sign & Publish APK
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Java 17 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -31,15 +34,104 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run unit tests and build APK
-        run: gradle :core:testDebugUnitTest :app:assembleDebug --stacktrace
+      - name: Decode Release Keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            KS_FILE="$RUNNER_TEMP/release.jks"
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            keytool -list -keystore "$KS_FILE" -storetype PKCS12 -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "Keystore decoded and verified for alias '$KEY_ALIAS'."
+          elif [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          else
+            echo "No release keystore configured for PR; building unsigned release."
+          fi
 
-      - name: Rename APK output
-        run: cp app/build/outputs/apk/debug/app-debug.apk fork-tube-debug.apk
+      - name: Run unit tests and build release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          VERSION_CODE=$((100 + ${{ github.run_number }}))
+          VERSION_NAME="0.2.${{ github.run_number }}"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          gradle :core:testDebugUnitTest :app:assembleRelease \
+            -PversionCode="$VERSION_CODE" \
+            -PversionName="$VERSION_NAME" \
+            --stacktrace
 
-      - name: Upload ForkTube APK
+      - name: Locate & verify APK
+        id: locate_apk
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          if [ -n "${KEYSTORE_PATH:-}" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "$APK_PATH"
+            else
+              keytool -printcert -jarfile "$APK_PATH"
+            fi
+          fi
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fork-tube-debug
-          path: fork-tube-debug.apk
+          name: ForkTube-APK
+          path: ${{ steps.locate_apk.outputs.apk_path }}
           retention-days: 7
+
+      - name: Publish APK to Latest Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE_APK="ForkTube-latest.apk"
+          cp "${{ steps.locate_apk.outputs.apk_path }}" "$RELEASE_APK"
+          NOTES="ForkTube v${VERSION_NAME} (build ${VERSION_CODE}) — $(git rev-parse --short HEAD): $(git log -1 --pretty=%s)"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$RELEASE_APK" --clobber
+            gh release edit latest --title "ForkTube v${VERSION_NAME}" --notes "$NOTES"
+          else
+            gh release create latest "$RELEASE_APK" --title "ForkTube v${VERSION_NAME}" --notes "$NOTES"
+          fi
+
+      - name: Send APK to Telegram
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            TARGET_APK="ForkTube_v${VERSION_NAME}_$(git rev-parse --short HEAD).apk"
+            cp "${{ steps.locate_apk.outputs.apk_path }}" "$TARGET_APK"
+            COMMIT_MSG=$(git log -1 --pretty=%s)
+            CAPTION=$(printf "Готова сборка ForkTube v%s (code %s)\n\n%s\n%s\n\n#forktube" "$VERSION_NAME" "$VERSION_CODE" "$COMMIT_MSG" "$(date +'%d.%m.%Y %H:%M UTC')")
+            RESP=$(curl -sS -w '\n%{http_code}' -F "chat_id=${TELEGRAM_CHAT_ID}" \
+              -F "document=@${TARGET_APK};type=application/vnd.android.package-archive" \
+              -F "caption=${CAPTION}" \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument")
+            HTTP_CODE=$(echo "$RESP" | tail -n 1)
+            if [ "$HTTP_CODE" != "200" ] || ! echo "$RESP" | grep -q '"ok":true'; then
+              echo "::error::Telegram sendDocument failed (HTTP $HTTP_CODE)"
+              exit 1
+            fi
+            echo "APK sent to Telegram successfully."
+          else
+            echo "::notice::TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not configured; skipping Telegram push."
+          fi
